@@ -17,14 +17,24 @@ class Settings(BaseSettings):
     store_db_path: Path = Path("data/store.db")
     checkpoints_db_path: Path = Path("data/checkpoints.db")
     runtime_log_path: Path = Path("logs/runtime.jsonl")
+    policies_dir: Path = Path("data/policies")
 
     # SQLite concurrency and async worker lease tuning
     sqlite_busy_timeout_ms: int = 5000
     worker_poll_interval_ms: int = 200
     job_lease_seconds: int = 60
 
-    # Optional in Slice 1 (no LLM calls yet); required starting Slice 2
+    # Hybrid Policy RAG settings (Slice 2)
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    rag_top_k: int = 4
+    rag_max_retrieval_hops: int = 3
+    # Calibrated empirically in Step 2B for bge-small-en-v1.5 cosine similarity
+    rag_min_cosine_sim: float = 0.65
+
+    # 2-Model Gemini cascade (Slice 2+)
     gemini_api_key: SecretStr | None = None
+    triage_model: str = "gemini-3.5-flash-lite"
+    agent_model: str = "gemini-4-hydrogen"
 
 
 def get_settings() -> Settings:

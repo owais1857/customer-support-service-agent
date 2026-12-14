@@ -163,3 +163,30 @@ CREATE TABLE IF NOT EXISTS spans (
 );
 
 CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans(trace_id, created_at ASC);
+
+-- =========================================================================
+-- 5. Hybrid Policy RAG Tables (FTS5 BM25 + sqlite-vec 384-d Cosine)
+--    All three tables share the exact same integer rowid (policy_chunks.id).
+-- =========================================================================
+
+CREATE TABLE IF NOT EXISTS policy_chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_id TEXT NOT NULL,               -- e.g. POL-RET-02
+    source_file TEXT NOT NULL,          -- e.g. POL-RET-02_open_box_restocking_fees.md
+    section_title TEXT NOT NULL,        -- Exact heading for citations
+    content TEXT NOT NULL,
+    content_hash TEXT NOT NULL,         -- SHA-256 of normalized section text
+    UNIQUE(doc_id, section_title)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS policy_chunks_fts USING fts5(
+    section_title,
+    content,
+    content='policy_chunks',
+    content_rowid='id',
+    tokenize='porter unicode61'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS policy_chunks_vec USING vec0(
+    embedding float[384] distance_metric=cosine
+);
