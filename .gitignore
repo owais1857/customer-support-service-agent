@@ -1,0 +1,23 @@
+# Python & uv environment
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets (ignore .env, but allow the committed template)
+.env
+.env.*
+!.env.example
+
+# Local SQLite databases (WAL files included) & runtime telemetry
+data/
+*.db
+*.db-wal
+*.db-shm
+logs/
+
+# OS & Editor
+.DS_Store
+Thumbs.db

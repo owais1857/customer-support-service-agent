@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Electronics Store Support Agent</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 20px; }
+    .container { max-width: 900px; margin: 0 auto; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+    .tabs { display: flex; gap: 8px; }
+    button, select, input { background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; font-size: 14px; }
+    button { cursor: pointer; }
+    button.active, button.primary { background: var(--accent); color: #0f172a; font-weight: 600; border-color: var(--accent); }
+    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+    .hidden { display: none; }
+    #chat-log { height: 420px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; margin-bottom: 12px; }
+    .msg { padding: 10px 12px; border-radius: 8px; max-width: 82%; line-height: 1.4; white-space: pre-wrap; }
+    .msg.user { align-self: flex-end; background: #0284c7; color: #fff; }
+    .msg.agent { align-self: flex-start; background: #0f172a; border: 1px solid var(--border); }
+    .meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 10px; }
+    .badge { padding: 2px 8px; border-radius: 999px; background: #334155; color: var(--text); }
+    .composer { display: flex; gap: 8px; }
+    .composer input { flex: 1; }
+    pre { background: #0f172a; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; }
+    .trace-card { border-bottom: 1px solid var(--border); padding: 10px 0; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h2 style="margin:0;">Electronics Store Support</h2>
+        <small style="color:var(--muted);">Slice 1 Walking Skeleton · FastAPI SSE + SQLite WAL Worker</small>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <label for="session-select" style="font-size:13px; color:var(--muted);">Session:</label>
+        <select id="session-select">
+          <option value="guest|">Guest (Unauthenticated)</option>
+        </select>
+        <div class="tabs">
+          <button id="tab-chat" class="active">Chat</button>
+          <button id="tab-traces">Local Traces</button>
+        </div>
+      </div>
+    </header>
+
+    <section id="view-chat" class="panel">
+      <div class="meta">
+        <span>Thread: <code id="thread-label">new</code></span>
+        <span>Status: <span id="status-badge" class="badge">Idle</span></span>
+      </div>
+      <div id="chat-log"></div>
+      <form id="chat-form" class="composer">
+        <input id="chat-input" type="text" placeholder="Type a message (try pasting a test card 4111-1111-1111-1111 to verify PII redaction in Traces)..." required />
+        <button type="submit" class="primary">Send</button>
+      </form>
+    </section>
+
+    <section id="view-traces" class="panel hidden">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <strong>Recent Redacted Traces (store.db)</strong>
+        <button id="refresh-traces">Refresh</button>
+      </div>
+      <div id="traces-list">Loading...</div>
+    </section>
+  </div>
+
+  <script>
+    let threadId = null;
+    const sessionSelect = document.getElementById("session-select");
+    const chatLog = document.getElementById("chat-log");
+    const chatForm = document.getElementById("chat-form");
+    const chatInput = document.getElementById("chat-input");
+    const statusBadge = document.getElementById("status-badge");
+    const threadLabel = document.getElementById("thread-label");
+
+    function addMsg(role, text) {
+      const div = document.createElement("div");
+      div.className = `msg ${role}`;
+      div.textContent = text;
+      chatLog.appendChild(div);
+      chatLog.scrollTop = chatLog.scrollHeight;
+    }
+
+    async function loadCustomers() {
+      const res = await fetch("/api/customers");
+      const customers = await res.json();
+      for (const c of customers) {
+        const opt = document.createElement("option");
+        opt.value = `customer|${c.id}`;
+        opt.textContent = `${c.name} (${c.id})`;
+        sessionSelect.appendChild(opt);
+      }
+    }
+
+    async function loadTraces() {
+      const container = document.getElementById("traces-list");
+      const res = await fetch("/api/traces");
+      const traces = await res.json();
+      if (!traces.length) {
+        container.textContent = "No traces yet. Send a chat message first.";
+        return;
+      }
+      container.innerHTML = traces.map(t => `
+        <div class="trace-card">
+          <div><strong>${t.trace_id}</strong> · thread=${t.thread_id} · status=${t.status} · ${t.latency_ms}ms</div>
+          <pre>${JSON.stringify(t.spans, null, 2)}</pre>
+        </div>
+      `).join("");
+    }
+
+    chatForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const message = chatInput.value.trim();
+      if (!message) return;
+
+      const [role, customerId] = sessionSelect.value.split("|");
+      addMsg("user", message);
+      chatInput.value = "";
+      statusBadge.textContent = "Submitting...";
+
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message,
+          thread_id: threadId,
+          role,
+          customer_id: customerId || null,
+        }),
+      });
+      const data = await res.json();
+      threadId = data.thread_id;
+      threadLabel.textContent = threadId;
+      statusBadge.textContent = data.status;
+
+      const es = new EventSource(`/api/jobs/${data.job_id}/stream`);
+      es.addEventListener("status", (ev) => {
+        const payload = JSON.parse(ev.data);
+        statusBadge.textContent = payload.status;
+      });
+      es.addEventListener("final", (ev) => {
+        const payload = JSON.parse(ev.data);
+        addMsg("agent", payload.reply);
+        statusBadge.textContent = "DONE";
+        es.close();
+      });
+      es.addEventListener("error", (ev) => {
+        if (ev.data) {
+          const payload = JSON.parse(ev.data);
+          addMsg("agent", `Error: ${payload.error}`);
+        }
+        statusBadge.textContent = "FAILED";
+        es.close();
+      });
+    });
+
+    document.getElementById("tab-chat").onclick = () => {
+      document.getElementById("view-chat").classList.remove("hidden");
+      document.getElementById("view-traces").classList.add("hidden");
+      document.getElementById("tab-chat").classList.add("active");
+      document.getElementById("tab-traces").classList.remove("active");
+    };
+    document.getElementById("tab-traces").onclick = () => {
+      document.getElementById("view-chat").classList.add("hidden");
+      document.getElementById("view-traces").classList.remove("hidden");
+      document.getElementById("tab-traces").classList.add("active");
+      document.getElementById("tab-chat").classList.remove("active");
+      loadTraces();
+    };
+    document.getElementById("refresh-traces").onclick = loadTraces;
+
+    loadCustomers();
+  </script>
+</body>
+</html>
