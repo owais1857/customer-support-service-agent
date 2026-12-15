@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     rag_top_k: int = 4
     rag_max_retrieval_hops: int = 3
     # Calibrated empirically in Step 2B for bge-small-en-v1.5 cosine similarity
-    rag_min_cosine_sim: float = 0.65
+    rag_min_cosine_sim: float = 0.71
 
     # 2-Model Gemini cascade (Slice 2+)
     gemini_api_key: SecretStr | None = None

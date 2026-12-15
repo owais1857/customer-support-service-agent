@@ -13,8 +13,8 @@ category: returns
 # Standard Return Window & Condition Requirements
 
 ## 14-Day Return Window
-VoltCraft Electronics accepts standard returns within 14 calendar days of the verified carrier
-delivery date recorded on the shipment. Day 14 is the final day an item qualifies for standard
+VoltCraft Electronics gives customers 14 calendar days after the verified carrier delivery date
+to return an order for a standard refund. Day 14 is the final day an item qualifies for standard
 return processing. Return requests submitted on Day 15 or later are classified as out-of-window
 and cannot be auto-approved; they must be routed to a Store Manager for exception review.
 
