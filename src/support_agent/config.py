@@ -28,13 +28,20 @@ class Settings(BaseSettings):
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     rag_top_k: int = 4
     rag_max_retrieval_hops: int = 3
-    # Calibrated empirically in Step 2B for bge-small-en-v1.5 cosine similarity
     rag_min_cosine_sim: float = 0.71
 
-    # 2-Model Gemini cascade (Slice 2+)
+    # 2-Model Gemini cascade & resilience settings
     gemini_api_key: SecretStr | None = None
     triage_model: str = "gemini-3.5-flash-lite"
     agent_model: str = "gemini-4-hydrogen"
+    llm_max_retries: int = 3
+    llm_base_backoff_seconds: float = 1.0
+    llm_backoff_jitter_ratio: float = 0.25
+
+    # Agent loop budgets & checkpoint hardening
+    max_tool_steps: int = 8
+    max_unresolved_loops: int = 2
+    langgraph_strict_msgpack: bool = True
 
 
 def get_settings() -> Settings:
