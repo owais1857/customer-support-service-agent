@@ -30,10 +30,17 @@ class Settings(BaseSettings):
     rag_max_retrieval_hops: int = 3
     rag_min_cosine_sim: float = 0.71
 
+    # Store policy & financial boundary settings (Slices 3 & 4 SSOT)
+    return_window_days: int = 14
+    auto_refund_max_cents: int = 5000
+    refund_velocity_window_days: int = 90
+    refund_velocity_max_auto_refunds: int = 2
+
     # 2-Model Gemini cascade & resilience settings
     gemini_api_key: SecretStr | None = None
     triage_model: str = "gemini-3.5-flash-lite"
     agent_model: str = "gemini-4-hydrogen"
+    llm_timeout_seconds: float = 30.0
     llm_max_retries: int = 3
     llm_base_backoff_seconds: float = 1.0
     llm_backoff_jitter_ratio: float = 0.25

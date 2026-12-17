@@ -1,4 +1,4 @@
-"""SDK-isolated 2-model Gemini cascade with backoff and full token accounting."""
+"""SDK-isolated 2-model Gemini cascade with bounded timeouts, backoff, and token accounting."""
 
 import asyncio
 import base64
@@ -7,6 +7,7 @@ import random
 import time
 from typing import Any, Literal, Protocol
 
+import httpx
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
@@ -21,7 +22,13 @@ TriageIntent = Literal[
 ]
 ThinkingLevel = Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"]
 
-_RETRYABLE_STATUS_CODES = frozenset({429, 500, 503, 504})
+_RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+_RETRYABLE_TRANSPORT_ERRORS = (
+    TimeoutError,
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+)
 
 
 class TokenUsage(BaseModel):
@@ -106,6 +113,15 @@ class LLMGateway(Protocol):
         tool_schemas: list[dict[str, Any]],
         thinking_level: ThinkingLevel = "LOW",
     ) -> LLMResponse: ...
+
+
+def _is_retryable_exception(exc: Exception) -> bool:
+    """Return True for transient HTTP status codes, timeouts, or dropped streams."""
+    if isinstance(exc, _RETRYABLE_TRANSPORT_ERRORS):
+        return True
+    if isinstance(exc, genai_errors.APIError):
+        return getattr(exc, "code", None) in _RETRYABLE_STATUS_CODES
+    return False
 
 
 def _extract_usage(response: Any) -> TokenUsage:
@@ -240,6 +256,7 @@ class GeminiGateway:
         api_key: str | None,
         triage_model: str,
         agent_model: str,
+        timeout_seconds: float = 30.0,
         max_retries: int = 3,
         base_backoff_seconds: float = 1.0,
         backoff_jitter_ratio: float = 0.25,
@@ -247,6 +264,7 @@ class GeminiGateway:
     ) -> None:
         self.triage_model = triage_model
         self.agent_model = agent_model
+        self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
         self.base_backoff_seconds = base_backoff_seconds
         self.backoff_jitter_ratio = backoff_jitter_ratio
@@ -257,7 +275,13 @@ class GeminiGateway:
                 raise ValueError(
                     "GEMINI_API_KEY is required in .env to initialize GeminiGateway."
                 )
-            self._client = genai.Client(api_key=api_key)
+            # Timeout is in milliseconds; attempts=1 disables hidden SDK retries so
+            # _call_with_backoff remains the single retry owner.
+            http_options = genai_types.HttpOptions(
+                timeout=max(1000, int(timeout_seconds * 1000)),
+                retry_options=genai_types.HttpRetryOptions(attempts=1),
+            )
+            self._client = genai.Client(api_key=api_key, http_options=http_options)
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "GeminiGateway":
@@ -270,6 +294,7 @@ class GeminiGateway:
             api_key=api_key,
             triage_model=settings.triage_model,
             agent_model=settings.agent_model,
+            timeout_seconds=settings.llm_timeout_seconds,
             max_retries=settings.llm_max_retries,
             base_backoff_seconds=settings.llm_base_backoff_seconds,
             backoff_jitter_ratio=settings.llm_backoff_jitter_ratio,
@@ -282,21 +307,23 @@ class GeminiGateway:
         contents: Any,
         config: genai_types.GenerateContentConfig,
     ) -> tuple[Any, int, int]:
-        """Call Gemini async API with exponential backoff + jitter on 429/503."""
+        """Call Gemini async API with per-attempt timeout and exponential backoff + jitter."""
         started = time.perf_counter()
         retries = 0
         while True:
             try:
-                response = await self._client.aio.models.generate_content(
-                    model=model,
-                    contents=contents,
-                    config=config,
+                response = await asyncio.wait_for(
+                    self._client.aio.models.generate_content(
+                        model=model,
+                        contents=contents,
+                        config=config,
+                    ),
+                    timeout=self.timeout_seconds,
                 )
                 elapsed_ms = int((time.perf_counter() - started) * 1000)
                 return response, elapsed_ms, retries
-            except genai_errors.APIError as exc:
-                code = getattr(exc, "code", None)
-                if code not in _RETRYABLE_STATUS_CODES or retries >= self.max_retries:
+            except Exception as exc:
+                if not _is_retryable_exception(exc) or retries >= self.max_retries:
                     raise
                 retries += 1
                 delay = self.base_backoff_seconds * (2 ** (retries - 1))
