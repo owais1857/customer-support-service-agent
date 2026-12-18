@@ -47,7 +47,8 @@ class Settings(BaseSettings):
     llm_base_backoff_seconds: float = 1.0
     llm_backoff_jitter_ratio: float = 0.25
 
-    # Agent loop budgets & checkpoint hardening
+    # Agent loop budgets, deferred tool loading & checkpoint hardening
+    tool_search_top_k: int = 3
     max_tool_steps: int = 8
     max_unresolved_loops: int = 2
     langgraph_strict_msgpack: bool = True
