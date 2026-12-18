@@ -159,7 +159,7 @@ async def test_e05_first_turn_explicit_human_escalation(tmp_path: Path) -> None:
     assert trace["model_primary"] == "deterministic-guard"
     assert trace["input_tokens"] == 0
 
-
+@pytest.mark.live_llm
 @pytest.mark.asyncio
 async def test_e03_and_e04_guest_policy_rag_and_fail_closed(tmp_path: Path) -> None:
     """E03 (cited Guest Q&A) + E04 (missing policy fail-closed) sharing one stdio MCP server."""

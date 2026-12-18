@@ -36,6 +36,9 @@ dev = [
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests", "evals"]
+markers = [
+    "live_llm: hits live Gemini API (skipped unless RUN_LIVE_LLM=1 or -m live_llm)",
+]
 
 [tool.ruff]
 line-length = 100

@@ -1,3 +1,4 @@
+import asyncio
 import base64
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,26 @@ from support_agent.observability.tracer import LocalTracer, SpanRecord, TraceRec
 from support_agent.rag.embedder import get_embedder
 from support_agent.rag.indexer import index_policies
 from support_agent.rag.seed_policies import write_policy_corpus
+
+
+def _make_text_response(text: str) -> Any:
+    part = SimpleNamespace(
+        thought=False,
+        function_call=None,
+        thought_signature=None,
+        text=text,
+    )
+    cand = SimpleNamespace(
+        finish_reason="STOP",
+        content=SimpleNamespace(parts=[part]),
+    )
+    usage = SimpleNamespace(
+        prompt_token_count=40,
+        cached_content_token_count=0,
+        thoughts_token_count=5,
+        candidates_token_count=10,
+    )
+    return SimpleNamespace(candidates=[cand], usage_metadata=usage)
 
 
 @pytest.mark.asyncio
@@ -124,6 +145,7 @@ async def test_gemini_gateway_backoff_signatures_and_hygiene() -> None:
 
     assert attempts == 2
     assert res.retry_count == 1
+    assert res.fallback_used is False
     assert res.usage.input_tokens == 120
     assert res.usage.cached_input_tokens == 80
     assert res.usage.thinking_tokens == 25
@@ -167,6 +189,177 @@ async def test_gemini_gateway_backoff_signatures_and_hygiene() -> None:
     assert roundtrip[1].parts[0].thought_signature == fake_sig
 
 
+@pytest.mark.asyncio
+async def test_gemini_gateway_timeout_and_504_fail_fast_by_default() -> None:
+    """Verify timeout_max_retries=0 fails fast in 1 attempt with zero fallback burn."""
+    called_models: list[str] = []
+
+    class _DeadlineModels:
+        async def generate_content(
+            self, *, model: str, contents: Any, config: Any
+        ) -> Any:
+            called_models.append(model)
+            raise genai_errors.APIError(
+                code=504, response_json={"error": {"message": "Deadline expired"}}
+            )
+
+    gateway = GeminiGateway(
+        api_key="unused",
+        triage_model="gemini-3.5-flash-lite",
+        agent_model="gemini-4-hydrogen",
+        agent_fallback_model="gemini-3.8-flash",
+        timeout_max_retries=0,
+        max_retries=3,
+        base_backoff_seconds=0.01,
+        client=SimpleNamespace(aio=SimpleNamespace(models=_DeadlineModels())),
+    )
+
+    with pytest.raises(genai_errors.APIError):
+        await gateway.generate_agent_turn(
+            system_prompt="Frozen prefix.",
+            messages=[ChatMessage(role="user", text="Hello")],
+            tool_schemas=[],
+            thinking_level="LOW",
+        )
+    assert called_models == ["gemini-4-hydrogen"]
+
+    # Opting into timeout_max_retries=1 retries a client TimeoutError cleanly
+    attempts = 0
+
+    class _SlowThenOkModels:
+        async def generate_content(
+            self, *, model: str, contents: Any, config: Any
+        ) -> Any:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                await asyncio.sleep(0.2)
+            return _make_text_response("Recovered after timeout.")
+
+    retry_gateway = GeminiGateway(
+        api_key="unused",
+        triage_model="gemini-3.5-flash-lite",
+        agent_model="gemini-4-hydrogen",
+        timeout_seconds=0.05,
+        timeout_max_retries=1,
+        base_backoff_seconds=0.01,
+        client=SimpleNamespace(aio=SimpleNamespace(models=_SlowThenOkModels())),
+    )
+    res = await retry_gateway.generate_agent_turn(
+        system_prompt="Frozen prefix.",
+        messages=[ChatMessage(role="user", text="Hello")],
+        tool_schemas=[],
+        thinking_level="LOW",
+    )
+    assert attempts == 2
+    assert res.retry_count == 1
+    assert res.text == "Recovered after timeout."
+
+
+@pytest.mark.asyncio
+async def test_gemini_gateway_daily_quota_fails_fast_and_counts_failover_retries() -> None:
+    """Verify PerDay 429 skips retries and transient failover sums retries across both models."""
+    called_models: list[str] = []
+
+    class _QuotaThenFallbackModels:
+        async def generate_content(
+            self, *, model: str, contents: Any, config: Any
+        ) -> Any:
+            called_models.append(model)
+            if model == "gemini-4-hydrogen":
+                raise genai_errors.APIError(
+                    code=429,
+                    response_json={
+                        "error": {
+                            "code": 429,
+                            "message": "Generate content requests per day limit exceeded.",
+                            "details": [
+                                {
+                                    "violations": [
+                                        {
+                                            "quotaId": (
+                                                "GenerateRequestsPerDayPerProjectPerModel"
+                                                "-FreeTier"
+                                            )
+                                        }
+                                    ]
+                                }
+                            ],
+                        }
+                    },
+                )
+            return _make_text_response("Served by fallback model.")
+
+    gateway = GeminiGateway(
+        api_key="unused",
+        triage_model="gemini-3.5-flash-lite",
+        agent_model="gemini-4-hydrogen",
+        agent_fallback_model="gemini-3.8-flash",
+        max_retries=3,
+        base_backoff_seconds=0.01,
+        client=SimpleNamespace(aio=SimpleNamespace(models=_QuotaThenFallbackModels())),
+    )
+
+    res = await gateway.generate_agent_turn(
+        system_prompt="Frozen prefix.",
+        messages=[ChatMessage(role="user", text="Check policy")],
+        tool_schemas=[],
+        thinking_level="LOW",
+    )
+    assert called_models == ["gemini-4-hydrogen", "gemini-3.8-flash"]
+    assert res.model == "gemini-3.8-flash"
+    assert res.fallback_used is True
+    assert res.retry_count == 0
+
+    # Transient 503 on primary (2 retries) + transient 429 RPM on fallback (1 retry) -> total 3
+    failover_calls: list[str] = []
+    fallback_attempts = 0
+
+    class _TransientFailoverModels:
+        async def generate_content(
+            self, *, model: str, contents: Any, config: Any
+        ) -> Any:
+            nonlocal fallback_attempts
+            failover_calls.append(model)
+            if model == "gemini-4-hydrogen":
+                raise genai_errors.APIError(
+                    code=503, response_json={"error": {"message": "overloaded"}}
+                )
+            fallback_attempts += 1
+            if fallback_attempts == 1:
+                raise genai_errors.APIError(
+                    code=429, response_json={"error": {"message": "RPM limit"}}
+                )
+            return _make_text_response("Recovered on fallback.")
+
+    failover_gateway = GeminiGateway(
+        api_key="unused",
+        triage_model="gemini-3.5-flash-lite",
+        agent_model="gemini-4-hydrogen",
+        agent_fallback_model="gemini-3.8-flash",
+        max_retries=2,
+        base_backoff_seconds=0.01,
+        client=SimpleNamespace(aio=SimpleNamespace(models=_TransientFailoverModels())),
+    )
+    res2 = await failover_gateway.generate_agent_turn(
+        system_prompt="Frozen prefix.",
+        messages=[ChatMessage(role="user", text="Check policy")],
+        tool_schemas=[],
+        thinking_level="LOW",
+    )
+    assert failover_calls == [
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.8-flash",
+    ]
+    assert res2.model == "gemini-3.8-flash"
+    assert res2.fallback_used is True
+    assert res2.retry_count == 3
+
+
+@pytest.mark.live_llm
 @pytest.mark.asyncio
 async def test_live_gemini_cascade_and_tracer_smoke(tmp_path: Path) -> None:
     """Verify real 2-model Gemini calls + token breakdown logged via LocalTracer."""
@@ -212,7 +405,7 @@ async def test_live_gemini_cascade_and_tracer_smoke(tmp_path: Path) -> None:
         thinking_level="LOW",
     )
     assert agent_res.usage.input_tokens > 0
-    assert agent_res.tool_calls, "Expected gemini-4-hydrogen to invoke search_policy"
+    assert agent_res.tool_calls, "Expected agent_model to invoke search_policy"
     assert agent_res.tool_calls[0].name == "search_policy"
 
     tracer = LocalTracer(
@@ -242,6 +435,7 @@ async def test_live_gemini_cascade_and_tracer_smoke(tmp_path: Path) -> None:
                 latency_ms=agent_res.latency_ms,
                 attributes={
                     "model": agent_res.model,
+                    "fallback_used": agent_res.fallback_used,
                     "tool_calls": [tc.name for tc in agent_res.tool_calls],
                     "has_thought_signature": bool(
                         agent_res.tool_calls[0].thought_signature_b64
@@ -261,11 +455,14 @@ async def test_live_gemini_cascade_and_tracer_smoke(tmp_path: Path) -> None:
             )
         ).fetchone()
     assert row is not None
-    assert row["model_primary"] == settings.agent_model
+    allowed_models = {settings.agent_model, settings.agent_fallback_model}
+    assert row["model_primary"] in allowed_models
+    assert row["model_primary"] == agent_res.model
     assert row["input_tokens"] > 0
     print(
         f"\n[LIVE 2C] triage={triage.model} ({triage.usage.model_dump()}) | "
-        f"agent={agent_res.model} ({agent_res.usage.model_dump()}) | "
+        f"agent={agent_res.model} (fallback={agent_res.fallback_used}, "
+        f"{agent_res.usage.model_dump()}) | "
         f"tool_call={agent_res.tool_calls[0].name} "
         f"sig={bool(agent_res.tool_calls[0].thought_signature_b64)}"
     )

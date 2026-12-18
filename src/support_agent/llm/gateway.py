@@ -1,13 +1,13 @@
-"""SDK-isolated 2-model Gemini cascade with bounded timeouts, backoff, and token accounting."""
+"""SDK-isolated 2-model Gemini cascade with bounded timeouts, backoff, and fallback."""
 
 import asyncio
 import base64
+import importlib
 import json
 import random
 import time
 from typing import Any, Literal, Protocol
 
-import httpx
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
@@ -22,12 +22,48 @@ TriageIntent = Literal[
 ]
 ThinkingLevel = Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"]
 
-_RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
-_RETRYABLE_TRANSPORT_ERRORS = (
+_TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503})
+_TIMEOUT_STATUS_CODES = frozenset({408, 504})
+
+
+def _collect_exception_types(
+    module_names: tuple[str, ...],
+    attr_names: tuple[str, ...],
+) -> tuple[type[BaseException], ...]:
+    """Optionally resolve transport exception classes across installed HTTP backends."""
+    found: list[type[BaseException]] = []
+    for mod_name in module_names:
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        for attr in attr_names:
+            exc_type = getattr(mod, attr, None)
+            if isinstance(exc_type, type) and issubclass(exc_type, BaseException):
+                found.append(exc_type)
+    return tuple(found)
+
+
+def _setting_default(field_name: str) -> Any:
+    """Read a field's default directly from Settings (SSOT in config.py)."""
+    return Settings.model_fields[field_name].default
+
+
+_TIMEOUT_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
     TimeoutError,
-    httpx.TimeoutException,
-    httpx.NetworkError,
-    httpx.RemoteProtocolError,
+    *_collect_exception_types(("httpx", "httpx2", "httpcore"), ("TimeoutException",)),
+    *_collect_exception_types(("aiohttp",), ("ServerTimeoutError",)),
+)
+_TRANSIENT_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
+    ConnectionError,
+    *_collect_exception_types(
+        ("httpx", "httpx2", "httpcore"),
+        ("NetworkError", "RemoteProtocolError"),
+    ),
+    *_collect_exception_types(
+        ("aiohttp",),
+        ("ClientConnectionError", "ClientPayloadError"),
+    ),
 )
 
 
@@ -82,6 +118,7 @@ class LLMResponse(BaseModel):
     finish_reason: str | None = None
     latency_ms: int = 0
     retry_count: int = 0
+    fallback_used: bool = False
 
 
 class TriageResponse(BaseModel):
@@ -115,13 +152,39 @@ class LLMGateway(Protocol):
     ) -> LLMResponse: ...
 
 
-def _is_retryable_exception(exc: Exception) -> bool:
-    """Return True for transient HTTP status codes, timeouts, or dropped streams."""
-    if isinstance(exc, _RETRYABLE_TRANSPORT_ERRORS):
+def _is_daily_quota_exhausted(exc: Exception) -> bool:
+    """Return True when a 429 error indicates daily (RPD) quota exhaustion."""
+    if not isinstance(exc, genai_errors.APIError):
+        return False
+    if getattr(exc, "code", None) != 429:
+        return False
+    payload = f"{getattr(exc, 'response_json', '')} {exc}".lower()
+    return "perday" in payload or "per day" in payload
+
+
+def _is_timeout_exception(exc: Exception) -> bool:
+    """Return True for client timeouts or server-side 408/504 deadline exceeded."""
+    if isinstance(exc, _TIMEOUT_TRANSPORT_ERRORS):
         return True
     if isinstance(exc, genai_errors.APIError):
-        return getattr(exc, "code", None) in _RETRYABLE_STATUS_CODES
+        return getattr(exc, "code", None) in _TIMEOUT_STATUS_CODES
     return False
+
+
+def _is_retryable_transient_exception(exc: Exception) -> bool:
+    """Return True for transient RPM/5xx errors or dropped streams (excludes RPD & timeouts)."""
+    if _is_daily_quota_exhausted(exc) or _is_timeout_exception(exc):
+        return False
+    if isinstance(exc, _TRANSIENT_TRANSPORT_ERRORS):
+        return True
+    if isinstance(exc, genai_errors.APIError):
+        return getattr(exc, "code", None) in _TRANSIENT_STATUS_CODES
+    return False
+
+
+def _should_fallback(exc: Exception) -> bool:
+    """Fail over on RPD exhaustion or transient 429/503—never double-spend on 504/timeout."""
+    return _is_daily_quota_exhausted(exc) or _is_retryable_transient_exception(exc)
 
 
 def _extract_usage(response: Any) -> TokenUsage:
@@ -248,26 +311,52 @@ def _parse_model_parts(response: Any) -> tuple[str, list[ToolCall], str | None]:
 
 
 class GeminiGateway:
-    """Two-model Gemini cascade (flash-lite triage + gemini-4-hydrogen agent)."""
+    """Two-model Gemini cascade with bounded timeouts and fallback model failover."""
 
     def __init__(
         self,
         *,
         api_key: str | None,
-        triage_model: str,
-        agent_model: str,
-        timeout_seconds: float = 30.0,
-        max_retries: int = 3,
-        base_backoff_seconds: float = 1.0,
-        backoff_jitter_ratio: float = 0.25,
+        triage_model: str | None = None,
+        agent_model: str | None = None,
+        agent_fallback_model: str | None = None,
+        timeout_seconds: float | None = None,
+        timeout_max_retries: int | None = None,
+        max_retries: int | None = None,
+        base_backoff_seconds: float | None = None,
+        backoff_jitter_ratio: float | None = None,
         client: Any | None = None,
     ) -> None:
-        self.triage_model = triage_model
-        self.agent_model = agent_model
-        self.timeout_seconds = timeout_seconds
-        self.max_retries = max_retries
-        self.base_backoff_seconds = base_backoff_seconds
-        self.backoff_jitter_ratio = backoff_jitter_ratio
+        self.triage_model: str = (
+            triage_model if triage_model is not None else _setting_default("triage_model")
+        )
+        self.agent_model: str = (
+            agent_model if agent_model is not None else _setting_default("agent_model")
+        )
+        self.agent_fallback_model = agent_fallback_model
+        self.timeout_seconds: float = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else _setting_default("llm_timeout_seconds")
+        )
+        self.timeout_max_retries: int = (
+            timeout_max_retries
+            if timeout_max_retries is not None
+            else _setting_default("llm_timeout_max_retries")
+        )
+        self.max_retries: int = (
+            max_retries if max_retries is not None else _setting_default("llm_max_retries")
+        )
+        self.base_backoff_seconds: float = (
+            base_backoff_seconds
+            if base_backoff_seconds is not None
+            else _setting_default("llm_base_backoff_seconds")
+        )
+        self.backoff_jitter_ratio: float = (
+            backoff_jitter_ratio
+            if backoff_jitter_ratio is not None
+            else _setting_default("llm_backoff_jitter_ratio")
+        )
         if client is not None:
             self._client = client
         else:
@@ -278,7 +367,7 @@ class GeminiGateway:
             # Timeout is in milliseconds; attempts=1 disables hidden SDK retries so
             # _call_with_backoff remains the single retry owner.
             http_options = genai_types.HttpOptions(
-                timeout=max(1000, int(timeout_seconds * 1000)),
+                timeout=max(1000, int(self.timeout_seconds * 1000)),
                 retry_options=genai_types.HttpRetryOptions(attempts=1),
             )
             self._client = genai.Client(api_key=api_key, http_options=http_options)
@@ -294,7 +383,9 @@ class GeminiGateway:
             api_key=api_key,
             triage_model=settings.triage_model,
             agent_model=settings.agent_model,
+            agent_fallback_model=settings.agent_fallback_model,
             timeout_seconds=settings.llm_timeout_seconds,
+            timeout_max_retries=settings.llm_timeout_max_retries,
             max_retries=settings.llm_max_retries,
             base_backoff_seconds=settings.llm_base_backoff_seconds,
             backoff_jitter_ratio=settings.llm_backoff_jitter_ratio,
@@ -306,10 +397,12 @@ class GeminiGateway:
         model: str,
         contents: Any,
         config: genai_types.GenerateContentConfig,
+        retry_counter: list[int] | None = None,
     ) -> tuple[Any, int, int]:
-        """Call Gemini async API with per-attempt timeout and exponential backoff + jitter."""
+        """Call Gemini async API with per-attempt timeout and split retry budgets."""
         started = time.perf_counter()
         retries = 0
+        timeout_retries = 0
         while True:
             try:
                 response = await asyncio.wait_for(
@@ -323,12 +416,58 @@ class GeminiGateway:
                 elapsed_ms = int((time.perf_counter() - started) * 1000)
                 return response, elapsed_ms, retries
             except Exception as exc:
-                if not _is_retryable_exception(exc) or retries >= self.max_retries:
+                if _is_timeout_exception(exc):
+                    if timeout_retries >= self.timeout_max_retries:
+                        raise
+                    timeout_retries += 1
+                    retries += 1
+                elif _is_retryable_transient_exception(exc):
+                    if retries >= self.max_retries:
+                        raise
+                    retries += 1
+                else:
                     raise
-                retries += 1
+
+                if retry_counter is not None:
+                    retry_counter[0] += 1
                 delay = self.base_backoff_seconds * (2 ** (retries - 1))
                 jitter = random.uniform(0.0, self.backoff_jitter_ratio * delay)
                 await asyncio.sleep(delay + jitter)
+
+    async def _call_with_fallback(
+        self,
+        *,
+        primary_model: str,
+        fallback_model: str | None,
+        contents: Any,
+        config: genai_types.GenerateContentConfig,
+    ) -> tuple[Any, int, int, str, bool]:
+        """Try primary_model; fail over on RPD or exhausted transient retries."""
+        started = time.perf_counter()
+        primary_retry_counter = [0]
+        try:
+            response, elapsed_ms, retries = await self._call_with_backoff(
+                model=primary_model,
+                contents=contents,
+                config=config,
+                retry_counter=primary_retry_counter,
+            )
+            return response, elapsed_ms, retries, primary_model, False
+        except Exception as exc:
+            if (
+                not fallback_model
+                or fallback_model == primary_model
+                or not _should_fallback(exc)
+            ):
+                raise
+            response, _, fallback_retries = await self._call_with_backoff(
+                model=fallback_model,
+                contents=contents,
+                config=config,
+            )
+            total_ms = int((time.perf_counter() - started) * 1000)
+            total_retries = primary_retry_counter[0] + fallback_retries
+            return response, total_ms, total_retries, fallback_model, True
 
     async def classify_triage(
         self,
@@ -380,10 +519,10 @@ class GeminiGateway:
         tool_schemas: list[dict[str, Any]],
         thinking_level: ThinkingLevel = "LOW",
     ) -> LLMResponse:
-        """Run one reasoning/tool step on agent_model (omits temperature/top_p/top_k)."""
+        """Run one reasoning/tool step on agent_model with fallback on quota/transient errors."""
         if thinking_level == "MINIMAL":
             raise ValueError(
-                "gemini-4-hydrogen does not support thinking_level='MINIMAL'."
+                "agent_model does not support thinking_level='MINIMAL'."
             )
 
         # Gemini 4 hygiene: omit temperature, top_p, top_k; steer via thinking_level
@@ -392,14 +531,17 @@ class GeminiGateway:
             tools=_to_genai_tools(tool_schemas),
             thinking_config=genai_types.ThinkingConfig(thinking_level=thinking_level),
         )
-        response, elapsed_ms, retries = await self._call_with_backoff(
-            model=self.agent_model,
-            contents=_to_genai_contents(messages),
-            config=config,
+        response, elapsed_ms, retries, active_model, fallback_used = (
+            await self._call_with_fallback(
+                primary_model=self.agent_model,
+                fallback_model=self.agent_fallback_model,
+                contents=_to_genai_contents(messages),
+                config=config,
+            )
         )
         text, tool_calls, finish_reason = _parse_model_parts(response)
         return LLMResponse(
-            model=self.agent_model,
+            model=active_model,
             thinking_level=thinking_level,
             text=text,
             tool_calls=tool_calls,
@@ -407,4 +549,5 @@ class GeminiGateway:
             finish_reason=finish_reason,
             latency_ms=elapsed_ms,
             retry_count=retries,
+            fallback_used=fallback_used,
         )

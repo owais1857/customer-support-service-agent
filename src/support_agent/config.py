@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     # SQLite concurrency and async worker lease tuning
     sqlite_busy_timeout_ms: int = 5000
     worker_poll_interval_ms: int = 200
-    job_lease_seconds: int = 60
+    job_lease_seconds: int = 180
 
     # Hybrid Policy RAG settings (Slice 2)
     embedding_model: str = "BAAI/bge-small-en-v1.5"
@@ -40,7 +40,9 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr | None = None
     triage_model: str = "gemini-3.5-flash-lite"
     agent_model: str = "gemini-4-hydrogen"
-    llm_timeout_seconds: float = 30.0
+    agent_fallback_model: str | None = "gemini-3.8-flash"
+    llm_timeout_seconds: float = 90.0
+    llm_timeout_max_retries: int = 0
     llm_max_retries: int = 3
     llm_base_backoff_seconds: float = 1.0
     llm_backoff_jitter_ratio: float = 0.25
