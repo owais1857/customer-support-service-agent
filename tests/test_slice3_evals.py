@@ -175,7 +175,7 @@ async def test_tool_registry_recall_aliases_and_fallback(tmp_path: Path) -> None
 
     # Natural query ("where is my order") expands 'where' before pruning stopwords
     matched, namespaces = search_deferred_tools(schemas, "where is my order", top_k=3)
-    assert namespaces == ["orders", "refunds", "shipping"]
+    assert namespaces == ["cancellations", "orders", "refunds", "shipping"]
     matched_names = [s["name"] for s in matched]
     assert "get_shipment_status" in matched_names
     assert "get_orders" in matched_names

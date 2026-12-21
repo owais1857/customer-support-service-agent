@@ -1,4 +1,4 @@
-"""Deterministic deferred tool registry and search matcher for tool_search (Slice 3B)."""
+"""Deterministic deferred tool registry and search matcher for tool_search (Slices 3 & 4)."""
 
 import json
 import re
@@ -10,9 +10,9 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _NAMESPACE_ALIASES: dict[str, str] = {
     "order": "orders",
     "orders": "orders",
-    "cancel": "orders",
-    "cancellation": "orders",
-    "cancellations": "orders",
+    "cancel": "cancellations",
+    "cancellation": "cancellations",
+    "cancellations": "cancellations",
     "ship": "shipping",
     "shipment": "shipping",
     "shipments": "shipping",
@@ -58,9 +58,9 @@ _SYNONYMS: dict[str, tuple[str, ...]] = {
     "delayed": ("shipment", "shipping", "delayed", "eta"),
     "ship": ("shipment", "shipping", "carrier", "tracking"),
     "carrier": ("shipment", "shipping", "tracking"),
-    "cancel": ("order", "detail", "item", "status"),
-    "return": ("refund", "eligibility", "window", "delivered"),
-    "refund": ("refund", "return", "eligibility", "history", "velocity"),
+    "cancel": ("cancel", "cancellation", "order", "item", "unshipped", "pending"),
+    "return": ("refund", "return", "issue", "eligibility", "window", "delivered"),
+    "refund": ("refund", "return", "issue", "eligibility", "history", "velocity"),
     "eligible": ("eligibility", "return", "refund", "window"),
     "history": ("refund", "prior", "velocity", "window"),
     "prior": ("refund", "history", "velocity"),
@@ -70,7 +70,13 @@ _SYNONYMS: dict[str, tuple[str, ...]] = {
 
 
 def _stem(token: str) -> str:
-    if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+    if (
+        len(token) > 4
+        and token.endswith("es")
+        and token[:-2].endswith(("s", "x", "z", "ch", "sh"))
+    ):
+        return token[:-2]
+    if len(token) > 3 and token.endswith("s") and not token.endswith(("ss", "us", "is")):
         return token[:-1]
     return token
 
@@ -131,7 +137,7 @@ def search_deferred_tools(
     if resolved_ns and resolved_ns in available_namespaces:
         candidates = [s for s in schemas if extract_namespace(s) == resolved_ns]
     else:
-        # Unknown namespace falls back to full read-only catalog instead of dead-ending
+        # Unknown namespace falls back to full catalog instead of dead-ending
         candidates = list(schemas)
 
     exact_tokens, syn_tokens = _extract_query_tokens(query)
@@ -146,6 +152,7 @@ def search_deferred_tools(
         prop_names = " ".join((params.get("properties") or {}).keys())
 
         name_tokens = _tokenize_content(name)
+        ns_tokens = _tokenize_content(ns)
         desc_tokens = _tokenize_content(description)
         prop_tokens = _tokenize_content(prop_names)
 
@@ -154,6 +161,8 @@ def search_deferred_tools(
             score += 3
         score += 4 * len(exact_tokens & name_tokens)
         score += 2 * len(syn_tokens & name_tokens)
+        score += 2 * len(exact_tokens & ns_tokens)
+        score += 1 * len(syn_tokens & ns_tokens)
         score += 2 * len(exact_tokens & desc_tokens)
         score += 1 * len(syn_tokens & desc_tokens)
         score += 1 * len(all_query_tokens & prop_tokens)

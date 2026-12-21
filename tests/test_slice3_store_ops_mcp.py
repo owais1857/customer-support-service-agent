@@ -1,4 +1,4 @@
-"""Slice 3A tests: authenticated read-only store_ops_mcp server & stdio client."""
+"""Slice 3A tests: authenticated store_ops_mcp read-only tools & schema hygiene."""
 
 import json
 from pathlib import Path
@@ -9,7 +9,10 @@ from support_agent.clock import FakeClock
 from support_agent.config import Settings
 from support_agent.db.connection import format_utc
 from support_agent.db.seed import seed_database
-from support_agent.mcp.store_ops_client import StdioStoreOpsMCPClient
+from support_agent.mcp.store_ops_client import (
+    SERVER_INJECTED_PARAMS,
+    StdioStoreOpsMCPClient,
+)
 from support_agent.mcp.store_ops_server import sanitize_untrusted_text
 
 
@@ -43,19 +46,20 @@ async def test_store_ops_mcp_schemas_strip_server_injected_params(tmp_path: Path
 
     names = [s["name"] for s in schemas]
     assert names == [
+        "cancel_order_items",
         "check_return_eligibility",
         "get_order_details",
         "get_orders",
         "get_refund_history",
         "get_shipment_status",
+        "issue_refund",
     ]
     for schema in schemas:
         props = schema["parameters"].get("properties", {})
         required = schema["parameters"].get("required", [])
-        assert "customer_id" not in props
-        assert "as_of_utc" not in props
-        assert "customer_id" not in required
-        assert "as_of_utc" not in required
+        for injected in SERVER_INJECTED_PARAMS:
+            assert injected not in props
+            assert injected not in required
         # Verify canonical key sorting for KV-cache stability
         serialized = json.dumps(schema["parameters"])
         assert serialized == json.dumps(schema["parameters"], sort_keys=True)

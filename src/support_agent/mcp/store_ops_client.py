@@ -1,8 +1,8 @@
-"""Typed stdio client wrapper for the authenticated read-only store_ops_mcp server."""
+"""Typed stdio client wrapper for the authenticated store_ops_mcp server (Slices 3 & 4)."""
 
 import json
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Protocol, Self
@@ -12,9 +12,30 @@ from fastmcp.client.transports import StdioTransport
 
 from support_agent.config import Settings
 
-# Parameters injected strictly by server-side auth_context / Clock (never exposed to LLM)
-SERVER_INJECTED_PARAMS = frozenset({"customer_id", "as_of_utc"})
-CLOCK_AWARE_TOOLS = frozenset({"check_return_eligibility", "get_refund_history"})
+# Parameters injected strictly by server-side auth_context / Clock / policy gate
+# (never exposed in LLM-facing schemas and always stripped from untrusted arguments)
+SERVER_INJECTED_PARAMS = frozenset(
+    {
+        "customer_id",
+        "as_of_utc",
+        "idempotency_key",
+        "approved_by",
+        "thread_id",
+        "actor_type",
+        "actor_id",
+        "rule_applied",
+        "override_amount_cents",
+    }
+)
+CLOCK_AWARE_TOOLS = frozenset(
+    {
+        "check_return_eligibility",
+        "get_refund_history",
+        "cancel_order_items",
+        "issue_refund",
+    }
+)
+MUTATING_TOOLS = frozenset({"cancel_order_items", "issue_refund"})
 
 
 class StoreOpsToolClient(Protocol):
@@ -29,6 +50,7 @@ class StoreOpsToolClient(Protocol):
         customer_id: str,
         arguments: Mapping[str, Any] | None = None,
         as_of_utc: str | None = None,
+        server_args: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]: ...
 
     async def get_orders(
@@ -69,6 +91,39 @@ class StoreOpsToolClient(Protocol):
         customer_id: str,
         window_days: int | None = None,
         as_of_utc: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def cancel_order_items(
+        self,
+        *,
+        customer_id: str,
+        order_id: str,
+        item_ids: Sequence[str],
+        idempotency_key: str,
+        reason: str = "Customer requested cancellation",
+        as_of_utc: str | None = None,
+        thread_id: str = "direct",
+        actor_type: str = "agent",
+        actor_id: str = "support_agent",
+        rule_applied: str = "UNSHIPPED_PENDING_ONLY",
+    ) -> dict[str, Any]: ...
+
+    async def issue_refund(
+        self,
+        *,
+        customer_id: str,
+        order_id: str,
+        item_id: str,
+        idempotency_key: str,
+        reason: str = "Customer requested return refund",
+        refund_type: str = "FULL",
+        approved_by: str = "AUTO_POLICY",
+        override_amount_cents: int | None = None,
+        as_of_utc: str | None = None,
+        thread_id: str = "direct",
+        actor_type: str = "agent",
+        actor_id: str = "support_agent",
+        rule_applied: str = "AUTO_REFUND_POLICY",
     ) -> dict[str, Any]: ...
 
 
@@ -170,6 +225,7 @@ class StdioStoreOpsMCPClient:
         customer_id: str,
         arguments: Mapping[str, Any] | None = None,
         as_of_utc: str | None = None,
+        server_args: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Execute a store_ops_mcp tool while forcibly overriding server-injected args."""
         if not customer_id or not customer_id.strip():
@@ -180,6 +236,12 @@ class StdioStoreOpsMCPClient:
             for k, v in (arguments or {}).items()
             if k not in SERVER_INJECTED_PARAMS and v is not None
         }
+        if server_args:
+            for k, v in server_args.items():
+                if k in SERVER_INJECTED_PARAMS and k not in {"customer_id", "as_of_utc"}:
+                    if v is not None:
+                        safe_args[k] = v
+
         safe_args["customer_id"] = customer_id
         if tool_name in CLOCK_AWARE_TOOLS and as_of_utc is not None:
             safe_args["as_of_utc"] = as_of_utc
@@ -252,4 +314,74 @@ class StdioStoreOpsMCPClient:
             customer_id=customer_id,
             arguments={"window_days": window_days},
             as_of_utc=as_of_utc,
+        )
+
+    async def cancel_order_items(
+        self,
+        *,
+        customer_id: str,
+        order_id: str,
+        item_ids: Sequence[str],
+        idempotency_key: str,
+        reason: str = "Customer requested cancellation",
+        as_of_utc: str | None = None,
+        thread_id: str = "direct",
+        actor_type: str = "agent",
+        actor_id: str = "support_agent",
+        rule_applied: str = "UNSHIPPED_PENDING_ONLY",
+    ) -> dict[str, Any]:
+        return await self.call_tool(
+            "cancel_order_items",
+            customer_id=customer_id,
+            arguments={
+                "order_id": order_id,
+                "item_ids": list(item_ids),
+                "reason": reason,
+            },
+            as_of_utc=as_of_utc,
+            server_args={
+                "idempotency_key": idempotency_key,
+                "thread_id": thread_id,
+                "actor_type": actor_type,
+                "actor_id": actor_id,
+                "rule_applied": rule_applied,
+            },
+        )
+
+    async def issue_refund(
+        self,
+        *,
+        customer_id: str,
+        order_id: str,
+        item_id: str,
+        idempotency_key: str,
+        reason: str = "Customer requested return refund",
+        refund_type: str = "FULL",
+        approved_by: str = "AUTO_POLICY",
+        override_amount_cents: int | None = None,
+        as_of_utc: str | None = None,
+        thread_id: str = "direct",
+        actor_type: str = "agent",
+        actor_id: str = "support_agent",
+        rule_applied: str = "AUTO_REFUND_POLICY",
+    ) -> dict[str, Any]:
+        return await self.call_tool(
+            "issue_refund",
+            customer_id=customer_id,
+            arguments={
+                "order_id": order_id,
+                "item_id": item_id,
+                "reason": reason,
+                "refund_type": refund_type,
+            },
+            as_of_utc=as_of_utc,
+            server_args={
+                "idempotency_key": idempotency_key,
+                "approved_by": approved_by,
+                "override_amount_cents": override_amount_cents,
+                "thread_id": thread_id,
+                "actor_type": actor_type,
+                "actor_id": actor_id,
+                "rule_applied": rule_applied,
+            },
         )
