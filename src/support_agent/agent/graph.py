@@ -117,6 +117,29 @@ async def open_checkpointer(
         yield checkpointer
 
 
+async def get_thread_pending_intent(
+    settings: Settings,
+    thread_id: str,
+    *,
+    checkpoints_db_path: Path | None = None,
+) -> str | None:
+    """Read any saved Guest pending_intent for thread_id from checkpoints.db."""
+    resolved_path = checkpoints_db_path or settings.checkpoints_db_path
+    if not resolved_path.exists():
+        return None
+    async with open_checkpointer(
+        settings, checkpoints_db_path=resolved_path
+    ) as checkpointer:
+        saved = await checkpointer.aget_tuple({"configurable": {"thread_id": thread_id}})
+    if saved is None or not saved.checkpoint:
+        return None
+    channel_values = saved.checkpoint.get("channel_values") or {}
+    pending = channel_values.get("pending_intent")
+    if isinstance(pending, str) and pending.strip():
+        return pending.strip()
+    return None
+
+
 def build_support_graph(
     *,
     settings: Settings,
@@ -739,22 +762,46 @@ async def execute_agent_turn(
 ) -> dict[str, Any]:
     """Execute one queued chat turn through LangGraph, SSE events, and LocalTracer."""
     started = time.perf_counter()
-    user_message = str(job.payload.get("message", ""))
+    resume_pending_intent = bool(job.payload.get("resume_pending_intent", False))
+    user_message = str(job.payload.get("message", "")).strip()
+
+    if resume_pending_intent:
+        saved_state = await graph.aget_state(
+            {"configurable": {"thread_id": job.thread_id}}
+        )
+        saved_intent = (
+            (saved_state.values or {}).get("pending_intent") if saved_state else None
+        )
+        if not user_message and isinstance(saved_intent, str):
+            user_message = saved_intent.strip()
+        if not user_message:
+            raise ValueError(
+                f"No pending_intent found on thread '{job.thread_id}' to resume."
+            )
+        base_agent_text = (
+            "I have signed in to my account. Please proceed with my saved request: "
+            f"{user_message}"
+        )
+        status_msg = "Signed in. Resuming your saved request..."
+    else:
+        base_agent_text = user_message
+        status_msg = "Analyzing request and checking store policies..."
 
     # Append YYYY-MM-DD at the tail of authenticated user turns (never in frozen system prompt)
-    if job.role != "guest" and job.customer_id is not None and clock is not None:
+    is_authenticated = job.role != "guest" and job.customer_id is not None
+    if is_authenticated and clock is not None:
         session_date = clock.now().date().isoformat()
-        agent_user_text = f"{user_message}\n\n[Session date: {session_date}]"
+        agent_user_text = f"{base_agent_text}\n\n[Session date: {session_date}]"
     else:
-        agent_user_text = user_message
+        agent_user_text = base_agent_text
 
     await queue.append_event(
         job.id,
         "status",
-        {"status": "RUNNING", "message": "Analyzing request and checking store policies..."},
+        {"status": "RUNNING", "message": status_msg},
     )
 
-    initial_input = {
+    initial_input: dict[str, Any] = {
         "thread_id": job.thread_id,
         "job_id": job.id,
         "auth_context": {"role": job.role, "customer_id": job.customer_id},
@@ -781,6 +828,9 @@ async def execute_agent_turn(
             "output_tokens": 0,
         },
     }
+    # Clear consumed/superseded pending_intent once the session is authenticated
+    if is_authenticated or resume_pending_intent:
+        initial_input["pending_intent"] = None
 
     final_state = await graph.ainvoke(
         initial_input,
@@ -836,6 +886,8 @@ async def execute_agent_turn(
         "handoff_packet_id": final_state.get("handoff_packet_id"),
         "triage_intent": final_state.get("triage_intent"),
         "last_rag_status": final_state.get("last_rag_status"),
+        "pending_intent": final_state.get("pending_intent"),
+        "resumed_from_login": resume_pending_intent,
         "active_tools": list(final_state.get("active_tools") or []),
         "agent_calls_count": int(final_state["agent_calls_count"]),
         "triage_calls_count": int(final_state["triage_calls_count"]),

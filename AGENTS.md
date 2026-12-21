@@ -13,20 +13,28 @@ Living engineering context for human contributors and coding agents. Full specif
 - **Runtime & Tooling:** Python 3.12 managed by `uv` (`pyproject.toml` + `uv.lock`), `src/support_agent/` package layout, `ruff` (line length 100), `pytest` + `pytest-asyncio`.
 - **Two-Process Split:** Process 1 (`api.py`, FastAPI + SSE) and Process 2 (`worker.py`, async polling worker) communicating through SQLite WAL.
 - **Persistence:** Unified SQLite in WAL mode (`data/store.db` for storefront, queue, hybrid policy index, audit, traces; separate `data/checkpoints.db` for LangGraph `AsyncSqliteSaver`).
-- **2-Model Free-Tier Cascade (via `google-genai` inside `llm/gateway.py`):**
+- **2-Model Free-Tier Cascade + Fallback (via `google-genai` inside `llm/gateway.py`):**
   - `triage_model`: `gemini-3.5-flash-lite` (`MINIMAL`/`LOW` thinking) for structured routing.
   - `agent_model`: `gemini-4-hydrogen` (`LOW`/`MEDIUM` thinking; `MINIMAL` rejected) for multi-step reasoning & tool use.
+  - `agent_fallback_model`: `gemini-3.8-flash` (automatic failover on daily `429` RPD exhaustion or exhausted transient `429`/`503` retries; never double-spends on `504`/timeout).
+  - **Resilience Tuning (SSOT in `config.py`):** `llm_timeout_seconds=90.0`, `llm_timeout_max_retries=0`, `llm_max_retries=3`, `job_lease_seconds=180`, SDK `HttpRetryOptions(attempts=1)` so `GeminiGateway` is the single retry owner.
   - **Gemini 4 API Hygiene:** Omit `temperature`, `top_p`, and `top_k`; steer reasoning via `thinking_level`; preserve `thought_signature` across multi-turn function calls.
-- **Tool Layer:** Local `fastmcp` stdio servers (`policy_mcp` read-only for all roles; `store_ops_mcp` authenticated only, deferred via `tool_search`).
+- **Tool Layer:** Local `fastmcp` stdio servers:
+  - `policy_mcp`: read-only for all roles (`search_policy`, `get_policy_section`).
+  - `store_ops_mcp`: authenticated read-only in Slice 3 (`get_orders`, `get_order_details`, `get_shipment_status`, `check_return_eligibility`, `get_refund_history`), physically unbound on `guest_graph` and loaded lazily via frozen-prefix `tool_search` + `call_discovered_tool`.
 - **Policy RAG:** 24 Markdown policy docs (48 heading-scoped chunks) in `data/policies/` indexed in SQLite FTS5 (BM25, 3x `section_title` boost) + `sqlite-vec` (384-d `BAAI/bge-small-en-v1.5` via `fastembed`) fused via RRF, top-4 chunks, `0.71` cosine similarity fail-closed floor (`INSUFFICIENT_POLICY_COVERAGE`).
 
 ## 3. Standard Commands
 
 ```powershell
-# Quality & tests
+# Quality & offline tests (default: 0 live API calls, skips @pytest.mark.live_llm)
 uv run ruff check .
 uv run ruff format .
 uv run pytest -v
+
+# Opt-in live Gemini smoke tests (uses free-tier RPD quota)
+uv run pytest -v -s -m live_llm -k "slice3"
+uv run pytest -v -s -m live_llm
 
 # Reset & seed local storefront DB / policy corpus / hybrid index
 uv run python -m support_agent.db.seed
@@ -38,19 +46,20 @@ uv run uvicorn support_agent.api:app --reload --port 8000
 uv run python -m support_agent.worker
 ```
 
-## 4. Repository Map (Current — Post-Slice 2)
+## 4. Repository Map (Current — Post-Slice 3)
 
 ```text
 customer-support-service-agent/
 ├── AGENTS.md                            # Living architecture & slice handoff context
+├── README.md                            # Project overview, setup, and architecture guide
 ├── data/
 │   └── policies/                        # 24 VoltCraft Electronics Markdown policy files
 ├── docs/                                # Locked specs (scope, design, ADRs, evaluation)
 ├── src/support_agent/
 │   ├── config.py                        # SSOT pydantic-settings (Settings, get_settings)
 │   ├── clock.py                         # Clock Protocol, SystemClock, FakeClock
-│   ├── api.py                           # FastAPI HTTP/SSE server & thin UI routes
-│   ├── worker.py                        # Async SQLite queue worker + LangGraph runner
+│   ├── api.py                           # FastAPI HTTP/SSE server, /api/auth/login & ownership checks
+│   ├── worker.py                        # Async SQLite queue worker (guest_graph + auth_graph)
 │   ├── db/
 │   │   ├── schema.sql                   # Store, queue, integrity, traces & hybrid RAG tables
 │   │   ├── connection.py                # WAL/PRAGMA helper (optional load_vec=True) & format_utc()
@@ -64,39 +73,44 @@ customer-support-service-agent/
 │   │   └── retriever.py                 # PolicyRetriever (BM25 + cosine + RRF + 0.71 floor)
 │   ├── mcp/
 │   │   ├── policy_server.py             # Local fastmcp stdio server (search_policy, get_policy_section)
-│   │   └── policy_client.py             # PolicyToolClient Protocol + StdioPolicyMCPClient
+│   │   ├── policy_client.py             # PolicyToolClient Protocol + StdioPolicyMCPClient
+│   │   ├── store_ops_server.py          # Authenticated read-only fastmcp server + untrusted sanitizer
+│   │   └── store_ops_client.py          # StoreOpsToolClient Protocol + StdioStoreOpsMCPClient
 │   ├── llm/
-│   │   └── gateway.py                   # LLMGateway Protocol + GeminiGateway (2-model cascade + backoff)
+│   │   └── gateway.py                   # LLMGateway Protocol + GeminiGateway (cascade, timeouts, fallback)
 │   ├── agent/
-│   │   ├── prompts.py                   # Frozen KV-cache-safe prompts + sorted core tool schemas
+│   │   ├── prompts.py                   # Frozen KV-cache-safe prompts + 5 sorted core tool schemas
+│   │   ├── tool_registry.py             # Deterministic deferred tool matcher + namespace aliases
 │   │   ├── guards.py                    # Deterministic input_guard + atomic handoff_packets/audit writer
-│   │   └── graph.py                     # LangGraph state machine, AsyncSqliteSaver & execute_agent_turn()
+│   │   └── graph.py                     # LangGraph state machine, AsyncSqliteSaver, continuity & runner
 │   ├── observability/
 │   │   ├── redactor.py                  # Luhn card + secret/SSN/email PII scrubber
 │   │   └── tracer.py                    # Tracer Protocol + LocalTracer (SQLite + JSONL)
 │   └── web/
-│       └── index.html                   # Thin vanilla HTML/JS Chat + Traces UI
+│       └── index.html                   # Thin vanilla HTML/JS Chat (login auto-resume) + Traces UI
 └── tests/
+    ├── conftest.py                      # Skips @pytest.mark.live_llm by default (0 quota)
     ├── test_slice1_evals.py             # Seed, E01 (queue/lease), E02 (PII redaction)
     ├── test_slice2_rag.py               # Hybrid RAG Hit@4 + fail-closed floor
-    ├── test_slice2_mcp_and_gateway.py   # policy_mcp stdio + GeminiGateway + live cascade smoke
-    └── test_slice2_evals.py             # E03 (Guest RAG), E04 (fail-closed), E05 (human handoff)
+    ├── test_slice2_mcp_and_gateway.py   # policy_mcp stdio + gateway resilience + live cascade smoke
+    ├── test_slice2_evals.py             # E03 (Guest RAG), E04 (fail-closed), E05 (human handoff)
+    ├── test_slice3_store_ops_mcp.py     # store_ops_mcp stdio, IDOR, sanitizer, FakeClock boundaries
+    ├── test_slice3_evals.py             # tool_registry, E07, E08, E09, loop cap + live Slice 3 smoke
+    └── test_slice3_continuity.py        # E06 (Guest-to-Logged-In continuity) + 403 thread hijack
 ```
 
 ## 5. Non-Negotiable Architectural Invariants
 
-1. **SSOT & Ports/Adapters:** All tunable thresholds, model names, retry/backoff knobs, and loop budgets live exclusively in `Settings` (`config.py`) and are injected via `from_settings()`. External SDKs sit behind `Protocol` seams (`Clock`, `Tracer`, `LLMGateway`, `PolicyToolClient`).
+1. **SSOT & Ports/Adapters:** All tunable thresholds, policy limits (`return_window_days=14`, `auto_refund_max_cents=5000`, `refund_velocity_window_days=90`, `refund_velocity_max_auto_refunds=2`), model names, timeout/retry knobs, and loop budgets live exclusively in `Settings` (`config.py`) and are injected via `from_settings()`. External SDKs sit behind `Protocol` seams (`Clock`, `Tracer`, `LLMGateway`, `PolicyToolClient`, `StoreOpsToolClient`).
 2. **SQLite Concurrency:** Always use `open_connection()` (`isolation_level=None`, `journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout`). Pass `load_vec=True` only when touching `policy_chunks_vec`. Wrap all writes in explicit `BEGIN IMMEDIATE ... COMMIT / ROLLBACK`.
-3. **Money & Time:** Store all currency amounts as `INTEGER` cents (`*_cents`). Inject `Clock` (`Protocol`) for all timestamps and format with `format_utc()`.
+3. **Money & Time:** Store all currency amounts as `INTEGER` cents (`*_cents`). Inject `Clock` (`Protocol`) for all timestamps, pass `as_of_utc` across MCP subprocess boundaries, and format with `format_utc()`.
 4. **Observability Chokepoint:** All runtime/eval telemetry must flow through `LocalTracer.record_trace()` so PII redaction runs automatically before hitting SQLite or `logs/runtime.jsonl`.
-5. **Security & Policy Gates:** Server-inject `customer_id` from session context (never from LLM args); wrap untrusted DB text (`gift_note`, etc.) in `<untrusted_order_data>` delimiters; compute refund amounts server-side from `order_items.unit_price_cents`; enforce `≤ $50` auto-refund cap, 90-day velocity cap, and `PENDING` status checks in deterministic Python code.
-6. **KV-Cache Hygiene:** Keep system prompt + key-sorted core tool schemas (`tool_search`, `search_policy`, `escalate_to_human`) frozen at the top; append discovered tool schemas at the tail; never inject live `HH:MM:SS` timestamps into the prefix.
+5. **Security & Isolation:** Physically unbind `store_ops_mcp` on `guest_graph`; strip `customer_id` and `as_of_utc` from LLM-facing schemas and inject server-side from `auth_context`/`Clock`; enforce `WHERE ... AND customer_id = ?` in SQL; wrap untrusted DB text (`gift_note`) in `<untrusted_order_data>` delimiters; enforce thread ownership (`403`) across accounts in `api.py`.
+6. **KV-Cache Hygiene (Option A Frozen Prefix):** Keep system prompt + key-sorted 5 core tool schemas (`call_discovered_tool`, `escalate_to_human`, `get_policy_section`, `search_policy`, `tool_search`) frozen at token 0; append discovered schemas in tail `tool` results and `[Session date: YYYY-MM-DD]` at the tail of authenticated user messages; keep `active_tools` sticky per thread.
 7. **Checkpoint Hardening:** Configure LangGraph `AsyncSqliteSaver` with `LANGGRAPH_STRICT_MSGPACK=true` and store only plain JSON/msgpack primitives in `SupportAgentState`.
 
 ## 6. Build Slice Status
 
 - [x] **Slice 1:** Walking skeleton, SQLite WAL schema & atomic queue, seed data, PII-redacted tracer, thin SSE UI, and passing evals (`E01`, `E02`).
 - [x] **Slice 2:** 24 Markdown policy docs, Hybrid FTS5 + `sqlite-vec` RRF indexer, `policy_mcp`, SDK-isolated 2-model Gemini cascade, LangGraph skeleton + `AsyncSqliteSaver`, `input_guard` first-turn human escalation, and passing evals (`E03`–`E05`).
-- [ ] **Slice 3 (Next):** Simulated auth continuity, `store_ops_mcp` (authenticated read-only order/shipment/eligibility tools), `tool_search` deferred loading with tail-appended schemas, line-item tracking, and evals (`E06`–`E09`).
-- [ ] **Slice 4:** Mutating tools inside `store_ops_mcp` (`cancel_order_items`, `issue_refund`), deterministic `policy_and_risk_gate`, transactional idempotency, LangGraph `interrupt()` HITL + Manager Review UI, `post_action_verifier`, and evals (`E10`–`E20`).
-- [ ] **Slice 5:** Full eval CLI (`evals.run`, `pass^3`, opt-in calibrated binary `--judge`), open/axial trace error analysis, and v1 benchmark log.
+- [x] **Slice 3:** Authenticated read-only `store_ops_mcp`, Option A frozen-prefix `tool_search

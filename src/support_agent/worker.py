@@ -13,6 +13,7 @@ from support_agent.db.connection import init_db
 from support_agent.db.queue import JobQueueRepository
 from support_agent.llm.gateway import GeminiGateway
 from support_agent.mcp.policy_client import StdioPolicyMCPClient
+from support_agent.mcp.store_ops_client import StdioStoreOpsMCPClient
 from support_agent.observability.tracer import LocalTracer
 from support_agent.rag.embedder import get_embedder
 from support_agent.rag.indexer import index_policies
@@ -60,23 +61,39 @@ async def run_worker_forever(
 
     async with (
         StdioPolicyMCPClient(settings) as policy_client,
+        StdioStoreOpsMCPClient(settings) as store_ops_client,
         open_checkpointer(settings) as checkpointer,
     ):
         policy_schemas = await policy_client.list_tool_schemas()
-        graph = build_support_graph(
+        store_ops_schemas = await store_ops_client.list_tool_schemas()
+
+        # Guest graph is physically unbound from store_ops_mcp; both graphs share checkpoints.db
+        guest_graph = build_support_graph(
             settings=settings,
             gateway=gateway,
             policy_client=policy_client,
             core_tool_schemas=policy_schemas,
+            store_ops_client=None,
+            clock=active_clock,
+            checkpointer=checkpointer,
+        )
+        auth_graph = build_support_graph(
+            settings=settings,
+            gateway=gateway,
+            policy_client=policy_client,
+            core_tool_schemas=policy_schemas,
+            store_ops_client=store_ops_client,
+            store_ops_tool_schemas=store_ops_schemas,
             clock=active_clock,
             checkpointer=checkpointer,
         )
         logger.info(
-            "Starting %s (store=%s, checkpoints=%s, tools=%s)",
+            "Starting %s (store=%s, checkpoints=%s, policy_tools=%s, store_ops_tools=%s)",
             active_worker_id,
             settings.store_db_path,
             settings.checkpoints_db_path,
             [s["name"] for s in policy_schemas],
+            [s["name"] for s in store_ops_schemas],
         )
 
         while True:
@@ -89,19 +106,26 @@ async def run_worker_forever(
                 await asyncio.sleep(poll_seconds)
                 continue
 
+            active_graph = (
+                auth_graph
+                if (job.role != "guest" and job.customer_id is not None)
+                else guest_graph
+            )
             logger.info(
-                "Claimed job %s (thread=%s, role=%s)",
+                "Claimed job %s (thread=%s, role=%s, resumed=%s)",
                 job.id,
                 job.thread_id,
                 job.role,
+                bool(job.payload.get("resume_pending_intent")),
             )
             try:
                 await execute_agent_turn(
                     job=job,
                     queue=queue,
                     tracer=tracer,
-                    graph=graph,
+                    graph=active_graph,
                     settings=settings,
+                    clock=active_clock,
                     env="runtime",
                 )
                 logger.info("Completed job %s", job.id)

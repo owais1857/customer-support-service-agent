@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Electronics Store Support Agent</title>
+  <title>VoltCraft Electronics Support Agent</title>
   <style>
     :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; }
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
@@ -20,7 +20,8 @@
     .msg { padding: 10px 12px; border-radius: 8px; max-width: 82%; line-height: 1.4; white-space: pre-wrap; }
     .msg.user { align-self: flex-end; background: #0284c7; color: #fff; }
     .msg.agent { align-self: flex-start; background: #0f172a; border: 1px solid var(--border); }
-    .meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 10px; }
+    .msg.system { align-self: center; background: transparent; color: var(--muted); font-size: 12px; border: 1px dashed var(--border); }
+    .meta { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted); margin-bottom: 10px; }
     .badge { padding: 2px 8px; border-radius: 999px; background: #334155; color: var(--text); }
     .composer { display: flex; gap: 8px; }
     .composer input { flex: 1; }
@@ -32,14 +33,15 @@
   <div class="container">
     <header>
       <div>
-        <h2 style="margin:0;">Electronics Store Support</h2>
-        <small style="color:var(--muted);">Slice 1 Walking Skeleton · FastAPI SSE + SQLite WAL Worker</small>
+        <h2 style="margin:0;">VoltCraft Electronics Support</h2>
+        <small style="color:var(--muted);">FastAPI SSE · SQLite WAL Worker · Hybrid Policy RAG · Scoped Store Ops MCP</small>
       </div>
-      <div style="display:flex; gap:8px; align-items:center;">
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
         <label for="session-select" style="font-size:13px; color:var(--muted);">Session:</label>
         <select id="session-select">
           <option value="guest|">Guest (Unauthenticated)</option>
         </select>
+        <button id="new-thread-btn" type="button">New Thread</button>
         <div class="tabs">
           <button id="tab-chat" class="active">Chat</button>
           <button id="tab-traces">Local Traces</button>
@@ -54,7 +56,7 @@
       </div>
       <div id="chat-log"></div>
       <form id="chat-form" class="composer">
-        <input id="chat-input" type="text" placeholder="Type a message (try pasting a test card 4111-1111-1111-1111 to verify PII redaction in Traces)..." required />
+        <input id="chat-input" type="text" placeholder="Ask a store policy question or check your orders..." required />
         <button type="submit" class="primary">Send</button>
       </form>
     </section>
@@ -70,7 +72,12 @@
 
   <script>
     let threadId = null;
+    let currentRole = "guest";
+    let currentCustomerId = null;
+    let activeEventSource = null;
+
     const sessionSelect = document.getElementById("session-select");
+    const newThreadBtn = document.getElementById("new-thread-btn");
     const chatLog = document.getElementById("chat-log");
     const chatForm = document.getElementById("chat-form");
     const chatInput = document.getElementById("chat-input");
@@ -83,6 +90,46 @@
       div.textContent = text;
       chatLog.appendChild(div);
       chatLog.scrollTop = chatLog.scrollHeight;
+    }
+
+    function resetThread() {
+      if (activeEventSource) {
+        activeEventSource.close();
+        activeEventSource = null;
+      }
+      threadId = null;
+      threadLabel.textContent = "new";
+      statusBadge.textContent = "Idle";
+      chatLog.innerHTML = "";
+    }
+
+    function subscribeToJob(jobId) {
+      if (activeEventSource) {
+        activeEventSource.close();
+      }
+      const es = new EventSource(`/api/jobs/${jobId}/stream`);
+      activeEventSource = es;
+
+      es.addEventListener("status", (ev) => {
+        const payload = JSON.parse(ev.data);
+        statusBadge.textContent = payload.status;
+      });
+      es.addEventListener("final", (ev) => {
+        const payload = JSON.parse(ev.data);
+        addMsg("agent", payload.reply);
+        statusBadge.textContent = "DONE";
+        es.close();
+        if (activeEventSource === es) activeEventSource = null;
+      });
+      es.addEventListener("error", (ev) => {
+        if (ev.data) {
+          const payload = JSON.parse(ev.data);
+          addMsg("agent", `Error: ${payload.error}`);
+        }
+        statusBadge.textContent = "FAILED";
+        es.close();
+        if (activeEventSource === es) activeEventSource = null;
+      });
     }
 
     async function loadCustomers() {
@@ -106,11 +153,67 @@
       }
       container.innerHTML = traces.map(t => `
         <div class="trace-card">
-          <div><strong>${t.trace_id}</strong> · thread=${t.thread_id} · status=${t.status} · ${t.latency_ms}ms</div>
+          <div>
+            <strong>${t.trace_id}</strong> · model=${t.model_primary || "n/a"} ·
+            thread=${t.thread_id} · status=${t.status} · ${t.latency_ms}ms ·
+            tokens(in=${t.input_tokens}, cached=${t.cached_input_tokens ?? 0}, out=${t.output_tokens})
+          </div>
           <pre>${JSON.stringify(t.spans, null, 2)}</pre>
         </div>
       `).join("");
     }
+
+    sessionSelect.addEventListener("change", async () => {
+      const [nextRole, rawCustomerId] = sessionSelect.value.split("|");
+      const nextCustomerId = rawCustomerId || null;
+
+      // Never carry an authenticated thread across different accounts or back to Guest
+      if (currentRole === "customer" && nextCustomerId !== currentCustomerId) {
+        resetThread();
+      }
+
+      if (nextRole === "guest") {
+        currentRole = "guest";
+        currentCustomerId = null;
+        addMsg("system", "Switched to Guest (Unauthenticated) session.");
+        return;
+      }
+
+      statusBadge.textContent = "Signing in...";
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          customer_id: nextCustomerId,
+          thread_id: threadId,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        addMsg("system", `Login failed: ${err.detail || res.statusText}`);
+        statusBadge.textContent = "Idle";
+        return;
+      }
+
+      const data = await res.json();
+      currentRole = "customer";
+      currentCustomerId = data.customer_id;
+      threadId = data.thread_id;
+      threadLabel.textContent = threadId;
+
+      if (data.resumed && data.job_id) {
+        addMsg("system", `Signed in as ${data.customer_name}. Resuming your saved request...`);
+        statusBadge.textContent = "QUEUED";
+        subscribeToJob(data.job_id);
+      } else {
+        addMsg("system", `Signed in as ${data.customer_name}.`);
+        statusBadge.textContent = "Idle";
+      }
+    });
+
+    newThreadBtn.addEventListener("click", () => {
+      resetThread();
+    });
 
     chatForm.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -132,30 +235,18 @@
           customer_id: customerId || null,
         }),
       });
+      if (!res.ok) {
+        const err = await res.json();
+        addMsg("agent", `Error: ${err.detail || res.statusText}`);
+        statusBadge.textContent = "FAILED";
+        return;
+      }
+
       const data = await res.json();
       threadId = data.thread_id;
       threadLabel.textContent = threadId;
       statusBadge.textContent = data.status;
-
-      const es = new EventSource(`/api/jobs/${data.job_id}/stream`);
-      es.addEventListener("status", (ev) => {
-        const payload = JSON.parse(ev.data);
-        statusBadge.textContent = payload.status;
-      });
-      es.addEventListener("final", (ev) => {
-        const payload = JSON.parse(ev.data);
-        addMsg("agent", payload.reply);
-        statusBadge.textContent = "DONE";
-        es.close();
-      });
-      es.addEventListener("error", (ev) => {
-        if (ev.data) {
-          const payload = JSON.parse(ev.data);
-          addMsg("agent", `Error: ${payload.error}`);
-        }
-        statusBadge.textContent = "FAILED";
-        es.close();
-      });
+      subscribeToJob(data.job_id);
     });
 
     document.getElementById("tab-chat").onclick = () => {

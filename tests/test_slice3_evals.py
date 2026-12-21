@@ -14,12 +14,13 @@ from support_agent.agent.graph import (
 )
 from support_agent.agent.tool_registry import search_deferred_tools
 from support_agent.clock import FakeClock
-from support_agent.config import Settings
+from support_agent.config import Settings, get_settings
 from support_agent.db.connection import open_connection
 from support_agent.db.queue import JobQueueRepository
 from support_agent.db.seed import seed_database
 from support_agent.llm.gateway import (
     ChatMessage,
+    GeminiGateway,
     LLMResponse,
     TokenUsage,
     ToolCall,
@@ -812,3 +813,134 @@ async def test_unloaded_tool_mcp_error_recovery_and_unresolved_loop_escalation(
     assert json.loads(pkt["summary_json"])["trigger_reason"] == (
         "UNRESOLVED_LOOP_BUDGET_EXCEEDED"
     )
+
+@pytest.mark.live_llm
+@pytest.mark.asyncio
+async def test_live_slice3_tool_search_and_line_item_tracking_smoke(
+    tmp_path: Path,
+) -> None:
+    """Live E07+E09 smoke: real Gemini cascade discovers store_ops_mcp tools and tracks ord_1001."""
+    base = get_settings()
+    if base.gemini_api_key is None:
+        pytest.skip("GEMINI_API_KEY not configured in .env")
+
+    settings = Settings(
+        store_db_path=tmp_path / "store.db",
+        checkpoints_db_path=tmp_path / "checkpoints.db",
+        runtime_log_path=tmp_path / "eval_runtime.jsonl",
+        policies_dir=tmp_path / "policies",
+        gemini_api_key=base.gemini_api_key,
+        triage_model=base.triage_model,
+        agent_model=base.agent_model,
+        agent_fallback_model=base.agent_fallback_model,
+        llm_timeout_seconds=base.llm_timeout_seconds,
+        llm_timeout_max_retries=base.llm_timeout_max_retries,
+        llm_max_retries=base.llm_max_retries,
+    )
+    await seed_database(settings.store_db_path, reset=True)
+    clock = FakeClock()
+
+    queue = JobQueueRepository(
+        db_path=settings.store_db_path,
+        clock=clock,
+        busy_timeout_ms=settings.sqlite_busy_timeout_ms,
+    )
+    tracer = LocalTracer(
+        db_path=settings.store_db_path,
+        jsonl_path=settings.runtime_log_path,
+        clock=clock,
+        busy_timeout_ms=settings.sqlite_busy_timeout_ms,
+    )
+    gateway = GeminiGateway.from_settings(settings)
+    policy_client = _StubPolicyClient()
+
+    async with (
+        StdioStoreOpsMCPClient(settings, db_path=settings.store_db_path) as store_ops,
+        open_checkpointer(settings) as checkpointer,
+    ):
+        graph = build_support_graph(
+            settings=settings,
+            gateway=gateway,
+            policy_client=policy_client,
+            core_tool_schemas=await policy_client.list_tool_schemas(),
+            store_ops_client=store_ops,
+            store_ops_tool_schemas=await store_ops.list_tool_schemas(),
+            clock=clock,
+            checkpointer=checkpointer,
+        )
+        await queue.enqueue_job(
+            thread_id="th_live_slice3",
+            job_type="CHAT_TURN",
+            role="customer",
+            customer_id="cust_alice",
+            payload={
+                "message": (
+                    "Where are all the items in my order ord_1001? "
+                    "Please give the status of each item."
+                )
+            },
+        )
+        job = await queue.claim_next_job("eval-worker")
+        assert job is not None
+        res = await execute_agent_turn(
+            job=job,
+            queue=queue,
+            tracer=tracer,
+            graph=graph,
+            settings=settings,
+            clock=clock,
+            env="eval",
+        )
+
+    async with open_connection(settings.store_db_path) as conn:
+        trace_row = await (
+            await conn.execute(
+                "SELECT model_primary, input_tokens, cached_input_tokens, "
+                "thinking_tokens, output_tokens FROM traces WHERE trace_id = ?",
+                (res["trace_id"],),
+            )
+        ).fetchone()
+        span_rows = await (
+            await conn.execute(
+                "SELECT name, status, attributes_json FROM spans WHERE trace_id = ?",
+                (res["trace_id"],),
+            )
+        ).fetchall()
+
+    print(
+        f"\n[LIVE SLICE 3] model={trace_row['model_primary']} | "
+        f"active_tools={res['active_tools']} | "
+        f"tokens=(in={trace_row['input_tokens']}, cached={trace_row['cached_input_tokens']}, "
+        f"think={trace_row['thinking_tokens']}, out={trace_row['output_tokens']})\n"
+        f"[REPLY]\n{res['reply']}\n"
+    )
+
+    assert res["triage_intent"] == "ACCOUNT_ACTION_OR_MULTI_INTENT"
+    assert res["escalated"] is False
+    assert res["agent_calls_count"] >= 2
+    assert len(res["active_tools"]) >= 1
+
+    tool_spans = [
+        (r["status"], json.loads(r["attributes_json"]))
+        for r in span_rows
+        if r["name"] == "tool.execute"
+    ]
+    assert any(
+        status == "OK" and attrs.get("tool") == "tool_search"
+        for status, attrs in tool_spans
+    )
+    assert any(
+        status == "OK"
+        and attrs.get("mcp_server") == "store_ops_mcp"
+        and attrs.get("tool") in {"get_shipment_status", "get_order_details", "get_orders"}
+        for status, attrs in tool_spans
+    )
+
+    reply_lower = res["reply"].lower()
+    assert "charger" in reply_lower
+    assert "keycap" in reply_lower
+    assert "speaker" in reply_lower
+    assert "delivered" in reply_lower
+    assert "delayed" in reply_lower
+    assert any(tok in reply_lower for tok in ("pending", "not shipped", "unshipped"))
+    assert trace_row is not None and trace_row["input_tokens"] > 0

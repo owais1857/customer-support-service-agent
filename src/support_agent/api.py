@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from support_agent.agent.graph import get_thread_pending_intent
 from support_agent.clock import SystemClock
 from support_agent.config import Settings, get_settings
 from support_agent.db.connection import init_db, open_connection
@@ -30,6 +31,49 @@ class ChatResponse(BaseModel):
     job_id: str
     thread_id: str
     status: str
+
+
+class LoginRequest(BaseModel):
+    customer_id: str = Field(min_length=1, max_length=128)
+    thread_id: str | None = None
+
+
+class LoginResponse(BaseModel):
+    authenticated: bool
+    role: UserRole
+    customer_id: str
+    customer_name: str
+    thread_id: str
+    resumed: bool
+    job_id: str | None = None
+    pending_intent: str | None = None
+
+
+async def _enforce_thread_ownership(
+    conn: Any,
+    *,
+    thread_id: str,
+    role: UserRole,
+    customer_id: str | None,
+) -> None:
+    """Block cross-account or Guest reuse of a thread already bound to another customer."""
+    async with conn.execute(
+        """
+        SELECT DISTINCT customer_id
+        FROM jobs
+        WHERE thread_id = ? AND customer_id IS NOT NULL
+        """,
+        (thread_id,),
+    ) as cur:
+        bound_ids = [row["customer_id"] for row in await cur.fetchall()]
+
+    if not bound_ids:
+        return
+    if role == "guest" or customer_id not in bound_ids:
+        raise HTTPException(
+            status_code=403,
+            detail="Thread is already bound to another customer account.",
+        )
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -68,26 +112,108 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 rows = await cur.fetchall()
         return [dict(row) for row in rows]
 
+    @app.post("/api/auth/login", response_model=LoginResponse)
+    async def simulated_login(req: LoginRequest) -> LoginResponse:
+        """Bind a verified customer_id to thread_id and auto-resume any saved pending_intent."""
+        thread_id = req.thread_id or f"th_{uuid4().hex[:10]}"
+
+        async with open_connection(
+            active_settings.store_db_path,
+            active_settings.sqlite_busy_timeout_ms,
+        ) as conn:
+            async with conn.execute(
+                "SELECT id, name FROM customers WHERE id = ?",
+                (req.customer_id,),
+            ) as cur:
+                customer_row = await cur.fetchone()
+            if customer_row is None:
+                raise HTTPException(status_code=404, detail="Unknown customer_id")
+
+            if req.thread_id:
+                await _enforce_thread_ownership(
+                    conn,
+                    thread_id=thread_id,
+                    role="customer",
+                    customer_id=req.customer_id,
+                )
+
+        pending_intent = (
+            await get_thread_pending_intent(active_settings, thread_id)
+            if req.thread_id
+            else None
+        )
+
+        if pending_intent:
+            job = await queue.enqueue_job(
+                thread_id=thread_id,
+                job_type="CHAT_TURN",
+                role="customer",
+                customer_id=req.customer_id,
+                payload={
+                    "message": pending_intent,
+                    "resume_pending_intent": True,
+                },
+            )
+            await queue.append_event(
+                job.id,
+                "status",
+                {
+                    "status": "QUEUED",
+                    "message": "Signed in. Resuming your saved request...",
+                },
+            )
+            return LoginResponse(
+                authenticated=True,
+                role="customer",
+                customer_id=str(customer_row["id"]),
+                customer_name=str(customer_row["name"]),
+                thread_id=thread_id,
+                resumed=True,
+                job_id=job.id,
+                pending_intent=pending_intent,
+            )
+
+        return LoginResponse(
+            authenticated=True,
+            role="customer",
+            customer_id=str(customer_row["id"]),
+            customer_name=str(customer_row["name"]),
+            thread_id=thread_id,
+            resumed=False,
+            job_id=None,
+            pending_intent=None,
+        )
+
     @app.post("/api/chat", response_model=ChatResponse)
     async def submit_chat_turn(req: ChatRequest) -> ChatResponse:
         """Enqueue a chat turn into SQLite and return immediately without blocking HTTP."""
         thread_id = req.thread_id or f"th_{uuid4().hex[:10]}"
         customer_id: str | None = None
 
-        if req.role == "customer":
-            if not req.customer_id:
-                raise HTTPException(status_code=400, detail="customer_id required for customer")
-            async with open_connection(
-                active_settings.store_db_path,
-                active_settings.sqlite_busy_timeout_ms,
-            ) as conn:
+        async with open_connection(
+            active_settings.store_db_path,
+            active_settings.sqlite_busy_timeout_ms,
+        ) as conn:
+            if req.role == "customer":
+                if not req.customer_id:
+                    raise HTTPException(
+                        status_code=400, detail="customer_id required for customer"
+                    )
                 async with conn.execute(
                     "SELECT id FROM customers WHERE id = ?",
                     (req.customer_id,),
                 ) as cur:
                     if await cur.fetchone() is None:
                         raise HTTPException(status_code=404, detail="Unknown customer_id")
-            customer_id = req.customer_id
+                customer_id = req.customer_id
+
+            if req.thread_id:
+                await _enforce_thread_ownership(
+                    conn,
+                    thread_id=thread_id,
+                    role=req.role,
+                    customer_id=customer_id,
+                )
 
         job = await queue.enqueue_job(
             thread_id=thread_id,
@@ -147,7 +273,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             async with conn.execute(
                 """
                 SELECT trace_id, thread_id, job_id, status, model_primary,
-                       input_tokens, output_tokens, shadow_cost_usd, latency_ms, created_at
+                       input_tokens, cached_input_tokens, thinking_tokens,
+                       output_tokens, shadow_cost_usd, latency_ms, created_at
                 FROM traces
                 ORDER BY created_at DESC
                 LIMIT 20
