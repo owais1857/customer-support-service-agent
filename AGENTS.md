@@ -113,4 +113,6 @@ customer-support-service-agent/
 
 - [x] **Slice 1:** Walking skeleton, SQLite WAL schema & atomic queue, seed data, PII-redacted tracer, thin SSE UI, and passing evals (`E01`, `E02`).
 - [x] **Slice 2:** 24 Markdown policy docs, Hybrid FTS5 + `sqlite-vec` RRF indexer, `policy_mcp`, SDK-isolated 2-model Gemini cascade, LangGraph skeleton + `AsyncSqliteSaver`, `input_guard` first-turn human escalation, and passing evals (`E03`–`E05`).
-- [x] **Slice 3:** Authenticated read-only `store_ops_mcp`, Option A frozen-prefix `tool_search
+- [x] **Slice 3:** Authenticated read-only `store_ops_mcp`, Option A frozen-prefix `tool_search` + `call_discovered_tool`, physical Guest/Auth graph split, simulated login (`POST /api/auth/login`) with Guest-to-Logged-In `pending_intent` auto-resume, gateway timeout/RPD fallback hardening, `@pytest.mark.live_llm` split, and passing evals (`E06`–`E09`, 22 offline + 3 opt-in live).
+- [ ] **Slice 4 (Next):** Mutating tools inside `store_ops_mcp` (`cancel_order_items`, `issue_refund`), deterministic `policy_and_risk_gate` (Confirm-Before-Commit, `≤ $50` cap, 14-day window, 90-day velocity cap), transactional `idempotency_keys`, LangGraph `interrupt()` HITL + Manager Review UI, `post_action_verifier`, and evals (`E10`–`E20`).
+- [ ] **Slice 5:** Full eval CLI (`evals.run`, `pass^3`, opt-in calibrated binary `--judge`), Local Telemetry UI polish, open/axial trace error analysis, and v1 benchmark log.
