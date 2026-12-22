@@ -112,7 +112,7 @@ def make_hitl_packet_id(*, thread_id: str, idempotency_key: str) -> str:
 
 
 def parse_strict_confirmation(user_message: str) -> ConfirmationVerdict:
-    """Strictly parse single-token yes/no (case, whitespace, trailing punctuation, minor typos)."""
+    """Strictly parse single-token yes/no (case, whitespace, trailing punct, minor typos)."""
     stripped = user_message.strip()
     normalized = _TRAILING_PUNCT_RE.sub("", stripped).strip().lower()
     if normalized in _YES_TOKENS:
@@ -131,6 +131,7 @@ def format_confirmation_prompt(
     draft: dict[str, Any],
     *,
     is_reprompt: bool = False,
+    staged_hitl: dict[str, Any] | None = None,
 ) -> str:
     """Render an exact, deterministic Confirm-Before-Commit prompt from live DB facts."""
     action_type = str(draft["action_type"])
@@ -151,6 +152,15 @@ def format_confirmation_prompt(
             f"for {draft['product_name']} on order {order_id}"
         )
 
+    hitl_note = ""
+    if staged_hitl is not None:
+        hitl_note = (
+            f" Right after your reply, I will also submit your refund request for "
+            f"{staged_hitl.get('product_name', 'your item')} "
+            f"({staged_hitl.get('amount_usd', '')}) on order {staged_hitl['order_id']} "
+            "to a Store Manager for approval."
+        )
+
     if is_reprompt:
         return (
             f"I can only proceed with a plain 'yes' or 'no'. Please reply with just "
@@ -159,8 +169,8 @@ def format_confirmation_prompt(
 
     return (
         f"Before I make any changes to your account, please confirm: would you like me to "
-        f"{summary}? No changes have been made yet. Please reply 'yes' to confirm or 'no' to "
-        "cancel."
+        f"{summary}? No changes have been made yet.{hitl_note} Please reply 'yes' to confirm "
+        "or 'no' to cancel."
     )
 
 
@@ -176,6 +186,13 @@ def format_verified_receipt(
         if mutation_result.get("idempotent_replay")
         else ""
     )
+    manager_note = str(draft.get("manager_note") or "").strip()
+    note_suffix = f" Manager note: {manager_note}" if manager_note else ""
+    approval_prefix = (
+        "Store Manager approved and verified"
+        if draft.get("approved_by") == "MANAGER" or draft.get("actor_type") == "manager"
+        else "Confirmed and verified"
+    )
 
     if action_type == "CANCEL_ITEM":
         items = draft.get("items") or []
@@ -183,15 +200,20 @@ def format_verified_receipt(
             f"{it['product_name']} ({it['unit_price_usd']})" for it in items
         )
         return (
-            f"Confirmed and verified: {item_lines} on order {order_id} has been cancelled "
+            f"{approval_prefix}: {item_lines} on order {order_id} has been cancelled "
             f"(order status: {mutation_result.get('order_status', 'PARTIAL')}){replay_note}."
+            f"{note_suffix}"
         )
 
     refund_id = str(mutation_result.get("refund_id", ""))
+    amount_usd = str(mutation_result.get("amount_usd") or draft["amount_usd"])
+    refund_type_label = str(
+        mutation_result.get("refund_type") or draft.get("refund_type", "FULL")
+    ).lower()
     return (
-        f"Confirmed and verified: your {str(draft.get('refund_type', 'FULL')).lower()} refund "
-        f"of {draft['amount_usd']} for {draft['product_name']} on order {order_id} has been "
-        f"processed (refund ID: {refund_id}){replay_note}."
+        f"{approval_prefix}: your {refund_type_label} refund of {amount_usd} for "
+        f"{draft['product_name']} on order {order_id} has been processed "
+        f"(refund ID: {refund_id}){replay_note}.{note_suffix}"
     )
 
 
@@ -249,6 +271,28 @@ def format_hitl_pause_reply(
     )
 
 
+def format_hitl_rejection_reply(
+    hitl_request: dict[str, Any],
+    *,
+    handoff_packet_id: str,
+    manager_note: str | None = None,
+) -> str:
+    """Render a clear customer notification when a Store Manager rejects a HITL request."""
+    order_id = str(hitl_request.get("order_id") or "")
+    product_name = str(hitl_request.get("product_name") or "your item")
+    amount_usd = str(hitl_request.get("amount_usd") or "")
+    action_label = (
+        "cancellation" if hitl_request.get("action_type") == "CANCEL_ITEM" else "refund"
+    )
+    note = (manager_note or "").strip()
+    note_clause = f" Manager note: {note}" if note else ""
+    return (
+        f"Update on review ticket {handoff_packet_id}: the Store Manager did not approve "
+        f"the {action_label} request for {product_name} ({amount_usd}) on order {order_id}. "
+        f"No refund or order change has been issued.{note_clause}"
+    )
+
+
 async def record_gate_audit(
     *,
     db_path: Path,
@@ -258,8 +302,10 @@ async def record_gate_audit(
     action: str,
     rule_applied: str,
     details: dict[str, Any],
+    actor_type: str = "system",
+    actor_id: str = "policy_and_risk_gate",
 ) -> None:
-    """Append a deterministic gate decision (BLOCK, CANCEL_DRAFT, COMMIT_REFUSED) to audit_log."""
+    """Append a deterministic gate or manager decision to immutable audit_log."""
     now_iso = format_utc(clock.now())
     async with open_connection(db_path, busy_timeout_ms) as conn:
         await conn.execute("BEGIN IMMEDIATE")
@@ -269,10 +315,12 @@ async def record_gate_audit(
                 INSERT INTO audit_log (
                     thread_id, actor_type, actor_id, action,
                     rule_applied, before_state_json, after_state_json, created_at
-                ) VALUES (?, 'system', 'policy_and_risk_gate', ?, ?, NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
                 """,
                 (
                     thread_id,
+                    actor_type,
+                    actor_id,
                     action,
                     rule_applied,
                     json.dumps(details, sort_keys=True),

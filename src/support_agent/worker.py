@@ -5,6 +5,7 @@ from uuid import uuid4
 from support_agent.agent.graph import (
     build_support_graph,
     execute_agent_turn,
+    execute_hitl_resume,
     open_checkpointer,
 )
 from support_agent.clock import Clock, SystemClock
@@ -30,7 +31,7 @@ async def run_worker_forever(
     clock: Clock | None = None,
     worker_id: str | None = None,
 ) -> None:
-    """Poll SQLite WAL queue, reclaim expired leases, and run LangGraph turns."""
+    """Poll SQLite WAL queue, reclaim expired leases, and run LangGraph turns & HITL resumes."""
     active_clock = clock or SystemClock()
     active_worker_id = worker_id or f"worker-{uuid4().hex[:6]}"
     await init_db(settings.store_db_path, settings.sqlite_busy_timeout_ms)
@@ -106,28 +107,39 @@ async def run_worker_forever(
                 await asyncio.sleep(poll_seconds)
                 continue
 
-            active_graph = (
-                auth_graph
-                if (job.role != "guest" and job.customer_id is not None)
-                else guest_graph
-            )
             logger.info(
-                "Claimed job %s (thread=%s, role=%s, resumed=%s)",
+                "Claimed job %s (type=%s, thread=%s, role=%s, resumed=%s)",
                 job.id,
+                job.job_type,
                 job.thread_id,
                 job.role,
                 bool(job.payload.get("resume_pending_intent")),
             )
             try:
-                await execute_agent_turn(
-                    job=job,
-                    queue=queue,
-                    tracer=tracer,
-                    graph=active_graph,
-                    settings=settings,
-                    clock=active_clock,
-                    env="runtime",
-                )
+                if job.job_type == "RESUME_HITL":
+                    await execute_hitl_resume(
+                        job=job,
+                        queue=queue,
+                        tracer=tracer,
+                        graph=auth_graph,
+                        settings=settings,
+                        env="runtime",
+                    )
+                else:
+                    active_graph = (
+                        auth_graph
+                        if (job.role != "guest" and job.customer_id is not None)
+                        else guest_graph
+                    )
+                    await execute_agent_turn(
+                        job=job,
+                        queue=queue,
+                        tracer=tracer,
+                        graph=active_graph,
+                        settings=settings,
+                        clock=active_clock,
+                        env="runtime",
+                    )
                 logger.info("Completed job %s", job.id)
             except Exception as exc:
                 logger.exception("Job %s failed", job.id)

@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VoltCraft Store Manager Review Portal</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; --danger: #ef4444; --warn: #f59e0b; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 20px; }
+    .container { max-width: 960px; margin: 0 auto; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+    button, select, input { background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; font-size: 14px; }
+    button { cursor: pointer; }
+    button.primary { background: var(--accent); color: #0f172a; font-weight: 600; border-color: var(--accent); }
+    button.approve { background: var(--ok); color: #052e16; font-weight: 600; border-color: var(--ok); }
+    button.reject { background: var(--danger); color: #fff; font-weight: 600; border-color: var(--danger); }
+    a.portal-link { color: var(--accent); text-decoration: none; font-size: 13px; border: 1px solid var(--border); padding: 7px 10px; border-radius: 6px; }
+    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 14px; }
+    .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+    .card { background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-bottom: 12px; }
+    .card-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+    .badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #334155; color: var(--text); }
+    .badge.PENDING { background: var(--warn); color: #0f172a; }
+    .badge.APPROVED { background: var(--ok); color: #052e16; }
+    .badge.REJECTED { background: var(--danger); color: #fff; }
+    .badge.ESCALATION { background: #6366f1; color: #fff; }
+    .meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 6px 14px; font-size: 13px; color: var(--muted); margin: 8px 0; }
+    .meta-grid strong { color: var(--text); }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+    .actions input[type="text"] { flex: 1; min-width: 220px; }
+    .actions input[type="number"] { width: 165px; }
+    .banner { font-size: 13px; color: var(--muted); margin: 0; }
+    .feedback { font-size: 13px; color: var(--accent); margin-bottom: 10px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h2 style="margin:0;">Store Manager Review Portal</h2>
+        <small style="color:var(--muted);">Tab-Scoped Bearer RBAC · LangGraph HITL Interrupt Approvals & Escalations</small>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <select id="manager-select"></select>
+        <button id="manager-login-btn" class="primary" type="button">Sign In</button>
+        <button id="manager-logout-btn" type="button">Sign Out</button>
+        <a class="portal-link" href="/" target="_blank" rel="noopener">Customer Chat ↗</a>
+      </div>
+    </header>
+
+    <section class="panel">
+      <div class="toolbar">
+        <div id="auth-status" class="banner">Not signed in.</div>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <label for="status-filter" style="font-size:13px; color:var(--muted);">Filter:</label>
+          <select id="status-filter">
+            <option value="PENDING">Pending Only</option>
+            <option value="ALL">All Handoffs</option>
+            <option value="APPROVED">Approved</option>
+            <option value="REJECTED">Rejected</option>
+          </select>
+          <button id="refresh-btn" type="button">Refresh</button>
+        </div>
+      </div>
+      <div id="feedback" class="feedback"></div>
+      <div id="handoffs-list">Sign in as a Store Manager to view pending HITL approvals.</div>
+    </section>
+  </div>
+
+  <script>
+    const MANAGER_SESSION_KEY = "voltcraft_manager_session";
+
+    let managerToken = null;
+    let managerActorId = null;
+    let managerName = null;
+
+    const managerSelect = document.getElementById("manager-select");
+    const authStatus = document.getElementById("auth-status");
+    const statusFilter = document.getElementById("status-filter");
+    const handoffsList = document.getElementById("handoffs-list");
+    const feedbackEl = document.getElementById("feedback");
+
+    function saveManagerSession() {
+      if (managerToken) {
+        sessionStorage.setItem(
+          MANAGER_SESSION_KEY,
+          JSON.stringify({
+            access_token: managerToken,
+            actor_id: managerActorId,
+            display_name: managerName,
+          })
+        );
+      } else {
+        sessionStorage.removeItem(MANAGER_SESSION_KEY);
+      }
+    }
+
+    function updateAuthBanner() {
+      if (managerToken) {
+        authStatus.textContent = `Signed in as ${managerName} (${managerActorId}) · Bearer RBAC active`;
+      } else {
+        authStatus.textContent = "Not signed in. Manager Bearer token required for /api/manager/*.";
+      }
+    }
+
+    function escapeHtml(raw) {
+      return String(raw ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    async function loadManagers() {
+      const res = await fetch("/api/managers");
+      const managers = await res.json();
+      managerSelect.innerHTML = "";
+      for (const m of managers) {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = `${m.name} (${m.id})`;
+        managerSelect.appendChild(opt);
+      }
+
+      const savedRaw = sessionStorage.getItem(MANAGER_SESSION_KEY);
+      if (savedRaw) {
+        try {
+          const saved = JSON.parse(savedRaw);
+          if (saved.access_token && saved.actor_id) {
+            managerToken = saved.access_token;
+            managerActorId = saved.actor_id;
+            managerName = saved.display_name || saved.actor_id;
+            managerSelect.value = managerActorId;
+            updateAuthBanner();
+            await loadHandoffs();
+            return;
+          }
+        } catch (_e) {
+          sessionStorage.removeItem(MANAGER_SESSION_KEY);
+        }
+      }
+      updateAuthBanner();
+    }
+
+    async function signInManager() {
+      const managerId = managerSelect.value;
+      if (!managerId) return;
+      feedbackEl.textContent = "";
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ role: "manager", manager_id: managerId }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        feedbackEl.textContent = `Sign-in failed: ${err.detail || res.statusText}`;
+        return;
+      }
+      const data = await res.json();
+      managerToken = data.access_token;
+      managerActorId = data.actor_id;
+      managerName = data.display_name;
+      saveManagerSession();
+      updateAuthBanner();
+      await loadHandoffs();
+    }
+
+    function signOutManager() {
+      managerToken = null;
+      managerActorId = null;
+      managerName = null;
+      saveManagerSession();
+      updateAuthBanner();
+      feedbackEl.textContent = "";
+      handoffsList.textContent = "Sign in as a Store Manager to view pending HITL approvals.";
+    }
+
+    async function loadHandoffs() {
+      if (!managerToken) {
+        handoffsList.textContent = "Sign in as a Store Manager to view pending HITL approvals.";
+        return;
+      }
+      const filterVal = statusFilter.value;
+      const res = await fetch(
+        `/api/manager/handoffs?status=${encodeURIComponent(filterVal)}`,
+        { headers: { Authorization: `Bearer ${managerToken}` } }
+      );
+      if (!res.ok) {
+        const err = await res.json();
+        handoffsList.textContent = `Access error (${res.status}): ${err.detail || res.statusText}`;
+        return;
+      }
+      const packets = await res.json();
+      if (!packets.length) {
+        handoffsList.textContent = `No ${filterVal.toLowerCase()} handoff packets found.`;
+        return;
+      }
+
+      handoffsList.innerHTML = packets.map((p) => {
+        const s = p.summary || {};
+        const prop = s.proposal || {};
+        const reasons = Array.isArray(s.reasons) ? s.reasons.join(", ") : (s.trigger_reason || "N/A");
+        const isActionable = p.packet_type === "HITL_APPROVAL" && p.status === "PENDING";
+        const isPartial = String(prop.refund_type || "").toUpperCase() === "PARTIAL";
+
+        let controlsHtml = "";
+        if (isActionable) {
+          const partialInput = isPartial
+            ? `<input type="number" step="0.01" min="0.01" max="${(Number(prop.amount_cents || 0) / 100).toFixed(2)}" placeholder="Partial $ amount" id="amt-${escapeHtml(p.id)}" />`
+            : "";
+          controlsHtml = `
+            <div class="actions">
+              <input type="text" placeholder="Optional manager note (logged to audit_log)" id="note-${escapeHtml(p.id)}" />
+              ${partialInput}
+              <button class="approve" type="button" onclick="decide('${escapeHtml(p.id)}', 'APPROVED', ${isPartial})">Approve</button>
+              <button class="reject" type="button" onclick="decide('${escapeHtml(p.id)}', 'REJECTED', false)">Reject</button>
+            </div>
+          `;
+        } else if (p.packet_type === "ESCALATION") {
+          controlsHtml = `<div style="margin-top:8px; font-size:12px; color:var(--muted);">Read-only escalation ticket (${escapeHtml(s.summary || s.trigger_reason || "")})</div>`;
+        } else if (p.manager_note) {
+          controlsHtml = `<div style="margin-top:8px; font-size:13px;"><strong>Manager Note:</strong> ${escapeHtml(p.manager_note)}</div>`;
+        }
+
+        return `
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <strong>${escapeHtml(p.id)}</strong>
+                <span class="badge ${escapeHtml(p.packet_type)}">${escapeHtml(p.packet_type)}</span>
+                <span class="badge ${escapeHtml(p.status)}">${escapeHtml(p.status)}</span>
+              </div>
+              <small style="color:var(--muted);">${escapeHtml(p.created_at)}</small>
+            </div>
+            <div class="meta-grid">
+              <div>Customer: <strong>${escapeHtml(p.customer_name || p.customer_id || "Guest")}</strong></div>
+              <div>Thread: <code>${escapeHtml(p.thread_id)}</code></div>
+              <div>Order / Item: <strong>${escapeHtml(prop.order_id || "—")} / ${escapeHtml(prop.product_name || prop.item_id || "—")}</strong></div>
+              <div>Amount / Type: <strong>${escapeHtml(prop.amount_usd || "—")} (${escapeHtml(prop.refund_type || prop.action_type || "—")})</strong></div>
+            </div>
+            <div style="font-size:13px; color:var(--muted);">
+              <strong>Trigger:</strong> ${escapeHtml(reasons)}<br/>
+              <strong>Customer Message:</strong> ${escapeHtml(s.customer_message || "")}
+            </div>
+            ${controlsHtml}
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function decide(packetId, decision, requirePartialAmount) {
+      if (!managerToken) return;
+      const noteInput = document.getElementById(`note-${packetId}`);
+      const amtInput = document.getElementById(`amt-${packetId}`);
+      const managerNote = noteInput ? noteInput.value.trim() : "";
+
+      let overrideAmountCents = null;
+      if (decision === "APPROVED" && requirePartialAmount && amtInput) {
+        const dollars = parseFloat(amtInput.value);
+        if (Number.isNaN(dollars) || dollars <= 0) {
+          feedbackEl.textContent = "Please enter a valid positive partial dollar amount before approving.";
+          return;
+        }
+        overrideAmountCents = Math.round(dollars * 100);
+      }
+
+      feedbackEl.textContent = `Submitting ${decision} for ${packetId}...`;
+      const res = await fetch(
+        `/api/manager/handoffs/${encodeURIComponent(packetId)}/decision`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${managerToken}`,
+          },
+          body: JSON.stringify({
+            decision,
+            manager_note: managerNote || null,
+            override_amount_cents: overrideAmountCents,
+          }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        feedbackEl.textContent = `Decision failed (${res.status}): ${data.detail || res.statusText}`;
+        return;
+      }
+      feedbackEl.textContent = `${packetId} marked ${data.status} (resume job ${data.resume_job_id} queued).`;
+      await loadHandoffs();
+    }
+
+    window.decide = decide;
+    document.getElementById("manager-login-btn").onclick = signInManager;
+    document.getElementById("manager-logout-btn").onclick = signOutManager;
+    document.getElementById("refresh-btn").onclick = loadHandoffs;
+    statusFilter.onchange = loadHandoffs;
+
+    loadManagers();
+  </script>
+</body>
+</html>

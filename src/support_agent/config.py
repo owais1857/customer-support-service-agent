@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     worker_poll_interval_ms: int = 200
     job_lease_seconds: int = 180
 
+    # Simulated RBAC token signing (Step 4C SSOT; override via AUTH_TOKEN_SECRET)
+    auth_token_secret: SecretStr = SecretStr("voltcraft-local-dev-auth-secret-change-me")
+    auth_token_ttl_seconds: int = 86400
+
     # Hybrid Policy RAG settings (Slice 2)
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     rag_top_k: int = 4

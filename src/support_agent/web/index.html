@@ -5,15 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>VoltCraft Electronics Support Agent</title>
   <style>
-    :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; }
+    :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; --warn: #f59e0b; }
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
     body { margin: 0; background: var(--bg); color: var(--text); padding: 20px; }
-    .container { max-width: 900px; margin: 0 auto; }
+    .container { max-width: 920px; margin: 0 auto; }
     header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
-    .tabs { display: flex; gap: 8px; }
+    .tabs { display: flex; gap: 8px; align-items: center; }
     button, select, input { background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; font-size: 14px; }
     button { cursor: pointer; }
     button.active, button.primary { background: var(--accent); color: #0f172a; font-weight: 600; border-color: var(--accent); }
+    a.portal-link { color: var(--accent); text-decoration: none; font-size: 13px; border: 1px solid var(--border); padding: 7px 10px; border-radius: 6px; }
+    a.portal-link:hover { border-color: var(--accent); }
     .panel { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
     .hidden { display: none; }
     #chat-log { height: 420px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; margin-bottom: 12px; }
@@ -23,6 +25,7 @@
     .msg.system { align-self: center; background: transparent; color: var(--muted); font-size: 12px; border: 1px dashed var(--border); }
     .meta { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted); margin-bottom: 10px; }
     .badge { padding: 2px 8px; border-radius: 999px; background: #334155; color: var(--text); }
+    .badge.paused { background: var(--warn); color: #0f172a; font-weight: 600; }
     .composer { display: flex; gap: 8px; }
     .composer input { flex: 1; }
     pre { background: #0f172a; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; }
@@ -34,7 +37,7 @@
     <header>
       <div>
         <h2 style="margin:0;">VoltCraft Electronics Support</h2>
-        <small style="color:var(--muted);">FastAPI SSE · SQLite WAL Worker · Hybrid Policy RAG · Scoped Store Ops MCP</small>
+        <small style="color:var(--muted);">FastAPI SSE · SQLite WAL Worker · Policy Gate · HITL Interrupt</small>
       </div>
       <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
         <label for="session-select" style="font-size:13px; color:var(--muted);">Session:</label>
@@ -45,6 +48,7 @@
         <div class="tabs">
           <button id="tab-chat" class="active">Chat</button>
           <button id="tab-traces">Local Traces</button>
+          <a class="portal-link" href="/manager" target="_blank" rel="noopener">Manager Portal ↗</a>
         </div>
       </div>
     </header>
@@ -71,10 +75,15 @@
   </div>
 
   <script>
+    const SESSION_KEY = "voltcraft_customer_session";
+
     let threadId = null;
     let currentRole = "guest";
     let currentCustomerId = null;
+    let accessToken = null;
     let activeEventSource = null;
+    let resumePollTimer = null;
+    let lastDeliveredResumeJobId = null;
 
     const sessionSelect = document.getElementById("session-select");
     const newThreadBtn = document.getElementById("new-thread-btn");
@@ -84,6 +93,30 @@
     const statusBadge = document.getElementById("status-badge");
     const threadLabel = document.getElementById("thread-label");
 
+    function saveTabSession() {
+      sessionStorage.setItem(
+        SESSION_KEY,
+        JSON.stringify({
+          role: currentRole,
+          customer_id: currentCustomerId,
+          access_token: accessToken,
+        })
+      );
+    }
+
+    function authHeaders(extra = {}) {
+      const headers = { ...extra };
+      if (accessToken) {
+        headers["Authorization"] = `Bearer ${accessToken}`;
+      }
+      return headers;
+    }
+
+    function setBadge(text, isPaused = false) {
+      statusBadge.textContent = text;
+      statusBadge.classList.toggle("paused", isPaused);
+    }
+
     function addMsg(role, text) {
       const div = document.createElement("div");
       div.className = `msg ${role}`;
@@ -92,15 +125,57 @@
       chatLog.scrollTop = chatLog.scrollHeight;
     }
 
+    function stopResumePolling() {
+      if (resumePollTimer) {
+        clearInterval(resumePollTimer);
+        resumePollTimer = null;
+      }
+    }
+
     function resetThread() {
+      stopResumePolling();
       if (activeEventSource) {
         activeEventSource.close();
         activeEventSource = null;
       }
       threadId = null;
+      lastDeliveredResumeJobId = null;
       threadLabel.textContent = "new";
-      statusBadge.textContent = "Idle";
+      setBadge("Idle", false);
       chatLog.innerHTML = "";
+    }
+
+    function startResumePolling(targetThreadId) {
+      stopResumePolling();
+      resumePollTimer = setInterval(async () => {
+        if (!targetThreadId || targetThreadId !== threadId) {
+          stopResumePolling();
+          return;
+        }
+        try {
+          const res = await fetch(
+            `/api/threads/${encodeURIComponent(targetThreadId)}/latest-resume`,
+            { headers: authHeaders() }
+          );
+          if (!res.ok) return;
+          const data = await res.json();
+          if (!data.has_resume || data.job_id === lastDeliveredResumeJobId) return;
+
+          if (data.status === "DONE" && data.result && data.result.reply) {
+            lastDeliveredResumeJobId = data.job_id;
+            stopResumePolling();
+            addMsg("agent", data.result.reply);
+            setBadge("DONE", false);
+          } else if (data.status === "FAILED") {
+            lastDeliveredResumeJobId = data.job_id;
+            stopResumePolling();
+            addMsg("agent", `Manager resume failed: ${data.error_text || "Unknown error"}`);
+            setBadge("FAILED", false);
+          }
+        } catch (_err) {
+          // Retry on next poll interval
+        }
+      }, 1500);
     }
 
     function subscribeToJob(jobId) {
@@ -112,12 +187,21 @@
 
       es.addEventListener("status", (ev) => {
         const payload = JSON.parse(ev.data);
-        statusBadge.textContent = payload.status;
+        setBadge(payload.status, payload.status === "PAUSED_HITL");
       });
       es.addEventListener("final", (ev) => {
         const payload = JSON.parse(ev.data);
         addMsg("agent", payload.reply);
-        statusBadge.textContent = "DONE";
+        if (payload.paused_hitl) {
+          setBadge("PAUSED_HITL", true);
+          addMsg(
+            "system",
+            "Waiting for Store Manager decision in /manager. This chat will update automatically."
+          );
+          startResumePolling(threadId);
+        } else {
+          setBadge("DONE", false);
+        }
         es.close();
         if (activeEventSource === es) activeEventSource = null;
       });
@@ -126,7 +210,7 @@
           const payload = JSON.parse(ev.data);
           addMsg("agent", `Error: ${payload.error}`);
         }
-        statusBadge.textContent = "FAILED";
+        setBadge("FAILED", false);
         es.close();
         if (activeEventSource === es) activeEventSource = null;
       });
@@ -140,6 +224,21 @@
         opt.value = `customer|${c.id}`;
         opt.textContent = `${c.name} (${c.id})`;
         sessionSelect.appendChild(opt);
+      }
+
+      const savedRaw = sessionStorage.getItem(SESSION_KEY);
+      if (savedRaw) {
+        try {
+          const saved = JSON.parse(savedRaw);
+          if (saved.role === "customer" && saved.customer_id && saved.access_token) {
+            currentRole = "customer";
+            currentCustomerId = saved.customer_id;
+            accessToken = saved.access_token;
+            sessionSelect.value = `customer|${saved.customer_id}`;
+          }
+        } catch (_e) {
+          sessionStorage.removeItem(SESSION_KEY);
+        }
       }
     }
 
@@ -167,7 +266,6 @@
       const [nextRole, rawCustomerId] = sessionSelect.value.split("|");
       const nextCustomerId = rawCustomerId || null;
 
-      // Never carry an authenticated thread across different accounts or back to Guest
       if (currentRole === "customer" && nextCustomerId !== currentCustomerId) {
         resetThread();
       }
@@ -175,15 +273,18 @@
       if (nextRole === "guest") {
         currentRole = "guest";
         currentCustomerId = null;
+        accessToken = null;
+        saveTabSession();
         addMsg("system", "Switched to Guest (Unauthenticated) session.");
         return;
       }
 
-      statusBadge.textContent = "Signing in...";
+      setBadge("Signing in...", false);
       const res = await fetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          role: "customer",
           customer_id: nextCustomerId,
           thread_id: threadId,
         }),
@@ -191,23 +292,26 @@
       if (!res.ok) {
         const err = await res.json();
         addMsg("system", `Login failed: ${err.detail || res.statusText}`);
-        statusBadge.textContent = "Idle";
+        setBadge("Idle", false);
         return;
       }
 
       const data = await res.json();
       currentRole = "customer";
       currentCustomerId = data.customer_id;
+      accessToken = data.access_token;
+      saveTabSession();
+
       threadId = data.thread_id;
       threadLabel.textContent = threadId;
 
       if (data.resumed && data.job_id) {
         addMsg("system", `Signed in as ${data.customer_name}. Resuming your saved request...`);
-        statusBadge.textContent = "QUEUED";
+        setBadge("QUEUED", false);
         subscribeToJob(data.job_id);
       } else {
         addMsg("system", `Signed in as ${data.customer_name}.`);
-        statusBadge.textContent = "Idle";
+        setBadge("Idle", false);
       }
     });
 
@@ -223,11 +327,11 @@
       const [role, customerId] = sessionSelect.value.split("|");
       addMsg("user", message);
       chatInput.value = "";
-      statusBadge.textContent = "Submitting...";
+      setBadge("Submitting...", false);
 
       const res = await fetch("/api/chat", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           message,
           thread_id: threadId,
@@ -237,15 +341,15 @@
       });
       if (!res.ok) {
         const err = await res.json();
-        addMsg("agent", `Error: ${err.detail || res.statusText}`);
-        statusBadge.textContent = "FAILED";
+        addMsg("agent", `Notice: ${err.detail || res.statusText}`);
+        setBadge(res.status === 409 ? "PAUSED_HITL" : "FAILED", res.status === 409);
         return;
       }
 
       const data = await res.json();
       threadId = data.thread_id;
       threadLabel.textContent = threadId;
-      statusBadge.textContent = data.status;
+      setBadge(data.status, false);
       subscribeToJob(data.job_id);
     });
 

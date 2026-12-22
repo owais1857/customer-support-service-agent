@@ -1,4 +1,4 @@
-"""Slices 2–4 LangGraph orchestration, policy_and_risk_gate, confirmation & verifier."""
+"""Slices 2–4 LangGraph orchestration, policy_and_risk_gate, interrupt() HITL & verifier."""
 
 import json
 import operator
@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal, TypedDict
 
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 
 from support_agent.agent.guards import (
     create_handoff_packet,
@@ -24,6 +25,7 @@ from support_agent.agent.policy_gate import (
     format_commit_refusal,
     format_confirmation_prompt,
     format_hitl_pause_reply,
+    format_hitl_rejection_reply,
     format_verified_receipt,
     make_hitl_packet_id,
     parse_strict_confirmation,
@@ -94,6 +96,19 @@ def _has_mutating_tool_call(tool_calls: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _zero_usage() -> dict[str, int]:
+    return {
+        "input_tokens": 0,
+        "cached_input_tokens": 0,
+        "thinking_tokens": 0,
+        "output_tokens": 0,
+    }
+
+
+def _cents_to_usd(cents: int) -> str:
+    return f"${cents / 100:.2f}"
+
+
 class SupportAgentState(TypedDict):
     """Strict-msgpack-safe LangGraph state (plain primitives, dicts, and lists only)."""
 
@@ -105,6 +120,8 @@ class SupportAgentState(TypedDict):
     pending_intent: str | None
     pending_confirmation: dict[str, Any] | None
     pending_hitl: dict[str, Any] | None
+    pre_hitl_reply: str | None
+    hitl_decision: str | None
     confirmation_action: str | None
     confirmation_required: bool
     paused_hitl: bool
@@ -195,7 +212,7 @@ def build_support_graph(
     store_ops_tool_schemas: list[dict[str, Any]] | None = None,
     db_path: Path | None = None,
 ) -> Any:
-    """Compile the Slices 2–4 cyclic LangGraph state machine with deterministic gates."""
+    """Compile the Slices 2–4 cyclic LangGraph state machine with interrupt() HITL."""
     active_db_path = db_path or settings.store_db_path
     frozen_tools = build_core_tool_schemas(core_tool_schemas)
     cached_store_schemas: list[dict[str, Any]] | None = (
@@ -219,11 +236,7 @@ def build_support_graph(
         newly_loaded_tools: list[str],
         new_spans: list[dict[str, Any]],
     ) -> tuple[dict[str, Any], bool, bool, bool, str | None, bool]:
-        """Run a non-mutating core or read-only store_ops_mcp call.
-
-        Returns:
-            (payload, did_search, succeeded, failed, rag_status_update, indirect_injection)
-        """
+        """Run a non-mutating core or read-only store_ops_mcp call."""
         started = time.perf_counter()
         if tc.name == "search_policy":
             query = str(tc.arguments.get("query", ""))
@@ -539,7 +552,6 @@ def build_support_graph(
             "injection_suspected": bool(result.injection_suspected),
             "turn_spans": [*state["turn_spans"], span],
         }
-        # Suppress human-escalation shortcut while strict yes/no confirmation is active
         if result.explicit_human_request and not has_pending_confirmation:
             updates["escalation_reason"] = "EXPLICIT_HUMAN_REQUEST"
             updates["escalation_summary"] = (
@@ -562,6 +574,7 @@ def build_support_graph(
         draft = dict(state["pending_confirmation"] or {})
         verdict = parse_strict_confirmation(state["user_message"])
         elapsed_ms = int((time.perf_counter() - started) * 1000)
+        has_pending_hitl = bool(state.get("pending_hitl"))
 
         if verdict == "YES":
             span = {
@@ -613,6 +626,7 @@ def build_support_graph(
                 "confirmation_action": "CANCELLED",
                 "pending_confirmation": None,
                 "confirmation_required": False,
+                "pre_hitl_reply": reply if has_pending_hitl else None,
                 "final_reply": reply,
                 "messages": [ChatMessage(role="model", text=reply).model_dump()],
                 "turn_spans": [*state["turn_spans"], span],
@@ -678,6 +692,7 @@ def build_support_graph(
             "confirmation_action": "DROPPED",
             "pending_confirmation": None,
             "confirmation_required": False,
+            "pre_hitl_reply": reply if has_pending_hitl else None,
             "final_reply": reply,
             "messages": [ChatMessage(role="model", text=reply).model_dump()],
             "turn_spans": [*state["turn_spans"], span],
@@ -685,9 +700,12 @@ def build_support_graph(
 
     def route_after_confirmation(
         state: SupportAgentState,
-    ) -> Literal["commit_action", "__end__"]:
-        if state.get("confirmation_action") == "EXECUTE":
+    ) -> Literal["commit_action", "hitl_pause", "__end__"]:
+        action = state.get("confirmation_action")
+        if action == "EXECUTE":
             return "commit_action"
+        if action in {"CANCELLED", "DROPPED"} and state.get("pending_hitl"):
+            return "hitl_pause"
         return END
 
     async def commit_action_node(state: SupportAgentState) -> dict[str, Any]:
@@ -695,10 +713,17 @@ def build_support_graph(
         started = time.perf_counter()
         draft = dict(state.get("last_mutation_draft") or state.get("pending_confirmation") or {})
         action_type = str(draft.get("action_type") or "")
-        customer_id = str(state["auth_context"].get("customer_id") or "")
+        customer_id = str(
+            draft.get("customer_id") or state["auth_context"].get("customer_id") or ""
+        )
         role = str(state["auth_context"].get("role") or "guest")
+        is_manager_resume = str(draft.get("actor_type") or "") == "manager"
 
-        if role == "guest" or not customer_id or store_ops_client is None:
+        if (
+            (role == "guest" and not is_manager_resume)
+            or not customer_id
+            or store_ops_client is None
+        ):
             payload: dict[str, Any] = {
                 "status": "AUTH_REQUIRED",
                 "message": "Authenticated session required to commit store mutations.",
@@ -715,8 +740,8 @@ def build_support_graph(
                         reason=str(draft.get("reason") or "Customer requested cancellation"),
                         as_of_utc=now_iso,
                         thread_id=state["thread_id"],
-                        actor_type="customer",
-                        actor_id=customer_id,
+                        actor_type=str(draft.get("actor_type") or "customer"),
+                        actor_id=str(draft.get("actor_id") or customer_id),
                         rule_applied=str(draft.get("rule_applied") or "UNSHIPPED_PENDING_ONLY"),
                     )
                 elif action_type == "ISSUE_REFUND":
@@ -769,6 +794,7 @@ def build_support_graph(
                 "action_type": action_type,
                 "order_id": draft.get("order_id"),
                 "idempotency_key": draft.get("idempotency_key"),
+                "approved_by": draft.get("approved_by"),
                 "result_status": result_status,
                 "reason_code": payload.get("reason_code"),
                 "idempotent_replay": bool(payload.get("idempotent_replay", False)),
@@ -804,6 +830,8 @@ def build_support_graph(
             reply = format_commit_refusal(draft, payload)
             updates["final_reply"] = reply
             updates["messages"] = [ChatMessage(role="model", text=reply).model_dump()]
+            if state.get("pending_hitl"):
+                updates["pre_hitl_reply"] = reply
         elif commit_outcome == "EXECUTION_ERROR":
             updates["escalation_reason"] = "MUTATION_EXECUTION_ERROR"
             updates["escalation_summary"] = (
@@ -815,11 +843,13 @@ def build_support_graph(
 
     def route_after_commit(
         state: SupportAgentState,
-    ) -> Literal["post_action_verifier", "escalation_node", "__end__"]:
+    ) -> Literal["post_action_verifier", "hitl_pause", "escalation_node", "__end__"]:
         outcome = state.get("commit_outcome")
         if outcome == "OK":
             return "post_action_verifier"
         if outcome == "EXPECTED_REFUSAL":
+            if state.get("pending_hitl"):
+                return "hitl_pause"
             return END
         return "escalation_node"
 
@@ -851,12 +881,15 @@ def build_support_graph(
         }
         if verification.verified:
             reply = format_verified_receipt(draft, mutation_result)
-            return {
+            updates: dict[str, Any] = {
                 "post_action_verified": True,
                 "final_reply": reply,
                 "messages": [ChatMessage(role="model", text=reply).model_dump()],
                 "turn_spans": [*state["turn_spans"], span],
             }
+            if state.get("pending_hitl"):
+                updates["pre_hitl_reply"] = reply
+            return updates
 
         return {
             "post_action_verified": False,
@@ -870,8 +903,10 @@ def build_support_graph(
 
     def route_after_verifier(
         state: SupportAgentState,
-    ) -> Literal["escalation_node", "__end__"]:
+    ) -> Literal["hitl_pause", "escalation_node", "__end__"]:
         if state.get("post_action_verified") is True:
+            if state.get("pending_hitl"):
+                return "hitl_pause"
             return END
         return "escalation_node"
 
@@ -1302,26 +1337,27 @@ def build_support_graph(
             updates["pending_hitl"] = staged_hitl
         if staged_confirmation is not None:
             updates["pending_confirmation"] = staged_confirmation
-            if staged_hitl is None:
-                confirm_reply = format_confirmation_prompt(staged_confirmation)
-                updates["confirmation_required"] = True
-                updates["final_reply"] = confirm_reply
-                new_messages.append(
-                    ChatMessage(role="model", text=confirm_reply).model_dump()
-                )
+            confirm_reply = format_confirmation_prompt(
+                staged_confirmation,
+                staged_hitl=staged_hitl,
+            )
+            updates["confirmation_required"] = True
+            updates["final_reply"] = confirm_reply
+            new_messages.append(ChatMessage(role="model", text=confirm_reply).model_dump())
         return updates
 
     def route_after_policy_gate(
         state: SupportAgentState,
     ) -> Literal["hitl_pause", "agent_reasoner", "__end__"]:
-        if state.get("pending_hitl"):
-            return "hitl_pause"
+        # Always collect strict yes/no on any autonomous confirmation BEFORE pausing HITL (E17)
         if state.get("confirmation_required"):
             return END
+        if state.get("pending_hitl"):
+            return "hitl_pause"
         return "agent_reasoner"
 
     async def hitl_pause_node(state: SupportAgentState) -> dict[str, Any]:
-        """Replay-safe HITL handoff writer (Step 4C adds interrupt() right after persist)."""
+        """Replay-safe HITL pause node using real LangGraph interrupt() + Command(resume=...)."""
         started = time.perf_counter()
         hitl_request = dict(state.get("pending_hitl") or {})
         reasons = [str(r) for r in (hitl_request.get("reasons") or [])]
@@ -1349,35 +1385,150 @@ def build_support_graph(
             },
             packet_id=deterministic_packet_id,
         )
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        pause_elapsed_ms = int((time.perf_counter() - started) * 1000)
 
-        turn_spans = list(state["turn_spans"])
-        if created:
-            turn_spans.append(
-                {
-                    "name": "hitl.pause",
-                    "status": "PAUSED_HITL",
-                    "latency_ms": elapsed_ms,
-                    "attributes": {
-                        "handoff_packet_id": packet_id,
-                        "trigger_reason": primary_reason,
-                        "reasons": reasons,
-                        "order_id": hitl_request.get("order_id"),
-                        "item_id": hitl_request.get("item_id"),
-                        "amount_cents": hitl_request.get("amount_cents"),
-                    },
-                }
-            )
+        hitl_msg = format_hitl_pause_reply(hitl_request, packet_id)
+        pre_reply = str(state.get("pre_hitl_reply") or "").strip()
+        combined_pause_reply = f"{pre_reply}\n\n{hitl_msg}" if pre_reply else hitl_msg
 
-        reply = format_hitl_pause_reply(hitl_request, packet_id)
-        return {
-            "paused_hitl": True,
-            "handoff_packet_id": packet_id,
-            "pending_hitl": None,
-            "final_reply": reply,
-            "messages": [ChatMessage(role="model", text=reply).model_dump()],
-            "turn_spans": turn_spans,
+        pause_span = (
+            {
+                "name": "hitl.pause",
+                "status": "PAUSED_HITL",
+                "latency_ms": pause_elapsed_ms,
+                "attributes": {
+                    "handoff_packet_id": packet_id,
+                    "trigger_reason": primary_reason,
+                    "reasons": reasons,
+                    "order_id": hitl_request.get("order_id"),
+                    "item_id": hitl_request.get("item_id"),
+                    "amount_cents": hitl_request.get("amount_cents"),
+                },
+            }
+            if created
+            else None
+        )
+
+        # Suspend exact graph checkpoint until Manager approves or rejects via Command(resume=...)
+        resume_data = interrupt(
+            {
+                "handoff_packet_id": packet_id,
+                "thread_id": state["thread_id"],
+                "trigger_reason": primary_reason,
+                "reasons": reasons,
+                "proposal": hitl_request,
+                "reply": combined_pause_reply,
+                "pause_span": pause_span,
+            }
+        )
+
+        # --- Resumed via Command(resume=resume_data) ---
+        resume_started = time.perf_counter()
+        resume_dict = dict(resume_data) if isinstance(resume_data, dict) else {}
+        decision = str(resume_dict.get("decision") or "REJECTED").strip().upper()
+        manager_id = str(resume_dict.get("manager_id") or "mgr_01").strip()
+        manager_note = str(resume_dict.get("manager_note") or "").strip() or None
+        override_amount_cents = resume_dict.get("override_amount_cents")
+
+        resume_elapsed_ms = int((time.perf_counter() - resume_started) * 1000)
+        resume_span = {
+            "name": "hitl.resume",
+            "status": decision,
+            "latency_ms": resume_elapsed_ms,
+            "attributes": {
+                "handoff_packet_id": packet_id,
+                "decision": decision,
+                "manager_id": manager_id,
+                "has_manager_note": bool(manager_note),
+                "override_amount_cents": override_amount_cents,
+                "order_id": hitl_request.get("order_id"),
+                "item_id": hitl_request.get("item_id"),
+            },
         }
+
+        if decision == "APPROVED":
+            manager_draft = dict(hitl_request)
+            manager_draft["approved_by"] = "MANAGER"
+            manager_draft["actor_type"] = "manager"
+            manager_draft["actor_id"] = manager_id
+            manager_draft["rule_applied"] = "HITL_MANAGER_APPROVAL"
+            manager_draft["manager_note"] = manager_note
+            if override_amount_cents is not None:
+                manager_draft["override_amount_cents"] = int(override_amount_cents)
+                manager_draft["amount_cents"] = int(override_amount_cents)
+                manager_draft["amount_usd"] = _cents_to_usd(int(override_amount_cents))
+
+            return {
+                "hitl_decision": "APPROVED",
+                "paused_hitl": False,
+                "pending_hitl": None,
+                "pre_hitl_reply": None,
+                "escalated": False,
+                "escalation_reason": None,
+                "escalation_summary": None,
+                "handoff_packet_id": packet_id,
+                "last_mutation_draft": manager_draft,
+                "last_mutation_result": None,
+                "post_action_verified": None,
+                "commit_outcome": None,
+                "agent_calls_count": 0,
+                "triage_calls_count": 0,
+                "turn_spans": [resume_span],
+                "turn_usage": _zero_usage(),
+            }
+
+        # REJECTED: write zero refunds, record rejection + manager note to audit_log
+        await record_gate_audit(
+            db_path=active_db_path,
+            clock=clock,
+            busy_timeout_ms=settings.sqlite_busy_timeout_ms,
+            thread_id=state["thread_id"],
+            action="HITL_REJECTED",
+            rule_applied=primary_reason,
+            actor_type="manager",
+            actor_id=manager_id,
+            details={
+                "handoff_packet_id": packet_id,
+                "action_type": hitl_request.get("action_type"),
+                "order_id": hitl_request.get("order_id"),
+                "item_id": hitl_request.get("item_id"),
+                "idempotency_key": idem_key,
+                "decision": "REJECTED",
+                "manager_note": manager_note,
+            },
+        )
+        rejection_reply = format_hitl_rejection_reply(
+            hitl_request,
+            handoff_packet_id=packet_id,
+            manager_note=manager_note,
+        )
+        return {
+            "hitl_decision": "REJECTED",
+            "paused_hitl": False,
+            "pending_hitl": None,
+            "pre_hitl_reply": None,
+            "escalated": False,
+            "escalation_reason": None,
+            "escalation_summary": None,
+            "handoff_packet_id": packet_id,
+            "last_mutation_draft": None,
+            "last_mutation_result": None,
+            "post_action_verified": None,
+            "commit_outcome": None,
+            "final_reply": rejection_reply,
+            "messages": [ChatMessage(role="model", text=rejection_reply).model_dump()],
+            "agent_calls_count": 0,
+            "triage_calls_count": 0,
+            "turn_spans": [resume_span],
+            "turn_usage": _zero_usage(),
+        }
+
+    def route_after_hitl_pause(
+        state: SupportAgentState,
+    ) -> Literal["commit_action", "__end__"]:
+        if state.get("hitl_decision") == "APPROVED":
+            return "commit_action"
+        return END
 
     async def escalation_node(state: SupportAgentState) -> dict[str, Any]:
         started = time.perf_counter()
@@ -1437,6 +1588,8 @@ def build_support_graph(
         return {
             "escalated": True,
             "pending_confirmation": None,
+            "pending_hitl": None,
+            "pre_hitl_reply": None,
             "confirmation_required": False,
             "handoff_packet_id": packet_id,
             "escalation_reason": reason,
@@ -1470,10 +1623,20 @@ def build_support_graph(
     builder.add_conditional_edges("agent_reasoner", route_after_agent)
     builder.add_edge("tool_dispatcher", "agent_reasoner")
     builder.add_conditional_edges("policy_and_risk_gate", route_after_policy_gate)
-    builder.add_edge("hitl_pause", END)
+    builder.add_conditional_edges("hitl_pause", route_after_hitl_pause)
     builder.add_edge("escalation_node", END)
 
     return builder.compile(checkpointer=checkpointer)
+
+
+def _extract_interrupt_payload(final_state: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the first LangGraph interrupt() payload dict if execution paused."""
+    raw = final_state.get("__interrupt__")
+    if not raw:
+        return None
+    first = raw[0] if isinstance(raw, list | tuple) else raw
+    val = getattr(first, "value", first)
+    return dict(val) if isinstance(val, dict) else {"value": val}
 
 
 async def execute_agent_turn(
@@ -1486,7 +1649,7 @@ async def execute_agent_turn(
     clock: Clock | None = None,
     env: str = "runtime",
 ) -> dict[str, Any]:
-    """Execute one queued chat turn through LangGraph, SSE events, and LocalTracer."""
+    """Execute one queued CHAT_TURN through LangGraph, SSE events, and LocalTracer."""
     started = time.perf_counter()
     resume_pending_intent = bool(job.payload.get("resume_pending_intent", False))
     user_message = str(job.payload.get("message", "")).strip()
@@ -1527,13 +1690,16 @@ async def execute_agent_turn(
         {"status": "RUNNING", "message": status_msg},
     )
 
+    # Note: pending_confirmation and pending_hitl are intentionally omitted here so
+    # staged multi-intent drafts survive Turn 1 -> Turn 2 confirmation in checkpoints.db.
     initial_input: dict[str, Any] = {
         "thread_id": job.thread_id,
         "job_id": job.id,
         "auth_context": {"role": job.role, "customer_id": job.customer_id},
         "messages": [ChatMessage(role="user", text=agent_user_text).model_dump()],
         "user_message": user_message,
-        "pending_hitl": None,
+        "pre_hitl_reply": None,
+        "hitl_decision": None,
         "confirmation_action": None,
         "confirmation_required": False,
         "paused_hitl": False,
@@ -1556,14 +1722,8 @@ async def execute_agent_turn(
         "agent_calls_count": 0,
         "triage_calls_count": 0,
         "turn_spans": [],
-        "turn_usage": {
-            "input_tokens": 0,
-            "cached_input_tokens": 0,
-            "thinking_tokens": 0,
-            "output_tokens": 0,
-        },
+        "turn_usage": _zero_usage(),
     }
-    # Clear consumed/superseded pending_intent once the session is authenticated
     if is_authenticated or resume_pending_intent:
         initial_input["pending_intent"] = None
 
@@ -1573,21 +1733,30 @@ async def execute_agent_turn(
     )
     elapsed_ms = int((time.perf_counter() - started) * 1000)
 
+    interrupt_payload = _extract_interrupt_payload(final_state)
+    paused_hitl = interrupt_payload is not None
+
+    turn_spans = list(final_state.get("turn_spans") or [])
+    if paused_hitl and interrupt_payload is not None:
+        pause_span = interrupt_payload.get("pause_span")
+        if isinstance(pause_span, dict):
+            turn_spans.append(pause_span)
+
     agent_models = [
         str(s["attributes"].get("gen_ai.request.model"))
-        for s in final_state["turn_spans"]
+        for s in turn_spans
         if s["name"] == "llm.agent" and s["attributes"].get("gen_ai.request.model")
     ]
     if agent_models:
         model_primary = agent_models[-1]
-    elif final_state["agent_calls_count"] > 0:
+    elif final_state.get("agent_calls_count", 0) > 0:
         model_primary = settings.agent_model
-    elif final_state["triage_calls_count"] > 0:
+    elif final_state.get("triage_calls_count", 0) > 0:
         model_primary = settings.triage_model
     else:
         model_primary = "deterministic-guard"
 
-    usage = final_state["turn_usage"]
+    usage = final_state.get("turn_usage") or _zero_usage()
     spans = [
         SpanRecord(
             name=s["name"],
@@ -1595,10 +1764,10 @@ async def execute_agent_turn(
             latency_ms=int(s.get("latency_ms", 0)),
             attributes=dict(s.get("attributes", {})),
         )
-        for s in final_state["turn_spans"]
+        for s in turn_spans
     ]
 
-    trace_status = "PAUSED_HITL" if final_state.get("paused_hitl") else "OK"
+    trace_status = "PAUSED_HITL" if paused_hitl else "OK"
     trace = TraceRecord(
         thread_id=job.thread_id,
         job_id=job.id,
@@ -1614,25 +1783,121 @@ async def execute_agent_turn(
     )
     redactions = await tracer.record_trace(trace)
 
+    reply_text = (
+        str(interrupt_payload.get("reply") or "")
+        if paused_hitl and interrupt_payload is not None
+        else str(final_state.get("final_reply") or "")
+    )
+    handoff_id = (
+        str(interrupt_payload.get("handoff_packet_id"))
+        if paused_hitl and interrupt_payload is not None
+        else final_state.get("handoff_packet_id")
+    )
+
     result: dict[str, Any] = {
-        "reply": final_state["final_reply"],
+        "reply": reply_text,
         "trace_id": trace.trace_id,
         "pii_redactions": str(redactions),
-        "escalated": bool(final_state["escalated"]),
-        "paused_hitl": bool(final_state.get("paused_hitl")),
+        "escalated": bool(final_state.get("escalated")),
+        "paused_hitl": paused_hitl,
         "confirmation_required": bool(final_state.get("confirmation_required")),
         "confirmation_action": final_state.get("confirmation_action"),
         "commit_outcome": final_state.get("commit_outcome"),
         "post_action_verified": final_state.get("post_action_verified"),
-        "handoff_packet_id": final_state.get("handoff_packet_id"),
+        "handoff_packet_id": handoff_id,
         "triage_intent": final_state.get("triage_intent"),
         "last_rag_status": final_state.get("last_rag_status"),
         "pending_intent": final_state.get("pending_intent"),
         "pending_confirmation": final_state.get("pending_confirmation"),
         "resumed_from_login": resume_pending_intent,
         "active_tools": list(final_state.get("active_tools") or []),
-        "agent_calls_count": int(final_state["agent_calls_count"]),
-        "triage_calls_count": int(final_state["triage_calls_count"]),
+        "agent_calls_count": int(final_state.get("agent_calls_count", 0)),
+        "triage_calls_count": int(final_state.get("triage_calls_count", 0)),
+    }
+    final_job_status: Literal["DONE", "PAUSED_HITL"] = "PAUSED_HITL" if paused_hitl else "DONE"
+    await queue.append_event(job.id, "final", result)
+    await queue.complete_job(job.id, result=result, final_status=final_job_status)
+    return result
+
+
+async def execute_hitl_resume(
+    *,
+    job: Job,
+    queue: JobQueueRepository,
+    tracer: LocalTracer,
+    graph: Any,
+    settings: Settings,
+    env: str = "runtime",
+) -> dict[str, Any]:
+    """Resume a paused LangGraph checkpoint with a Store Manager decision via Command(resume)."""
+    started = time.perf_counter()
+    decision = str(job.payload.get("decision") or "REJECTED").strip().upper()
+    manager_id = str(job.payload.get("manager_id") or "mgr_01").strip()
+    manager_note = job.payload.get("manager_note")
+    override_amount_cents = job.payload.get("override_amount_cents")
+    handoff_packet_id = str(job.payload.get("handoff_packet_id") or "")
+
+    await queue.append_event(
+        job.id,
+        "status",
+        {
+            "status": "RUNNING",
+            "message": f"Applying Store Manager decision ({decision})...",
+        },
+    )
+
+    resume_payload = {
+        "handoff_packet_id": handoff_packet_id,
+        "decision": decision,
+        "manager_id": manager_id,
+        "manager_note": manager_note,
+        "override_amount_cents": override_amount_cents,
+    }
+    final_state = await graph.ainvoke(
+        Command(resume=resume_payload),
+        config={"configurable": {"thread_id": job.thread_id}},
+    )
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+
+    turn_spans = list(final_state.get("turn_spans") or [])
+    usage = final_state.get("turn_usage") or _zero_usage()
+    spans = [
+        SpanRecord(
+            name=s["name"],
+            status=s.get("status", "OK"),
+            latency_ms=int(s.get("latency_ms", 0)),
+            attributes=dict(s.get("attributes", {})),
+        )
+        for s in turn_spans
+    ]
+
+    trace = TraceRecord(
+        thread_id=job.thread_id,
+        job_id=job.id,
+        env=env,
+        status="OK",
+        model_primary="deterministic-hitl-resume",
+        input_tokens=usage.get("input_tokens", 0),
+        cached_input_tokens=usage.get("cached_input_tokens", 0),
+        thinking_tokens=usage.get("thinking_tokens", 0),
+        output_tokens=usage.get("output_tokens", 0),
+        latency_ms=elapsed_ms,
+        spans=spans,
+    )
+    redactions = await tracer.record_trace(trace)
+
+    result: dict[str, Any] = {
+        "reply": str(final_state.get("final_reply") or ""),
+        "trace_id": trace.trace_id,
+        "pii_redactions": str(redactions),
+        "escalated": bool(final_state.get("escalated")),
+        "paused_hitl": False,
+        "hitl_decision": final_state.get("hitl_decision") or decision,
+        "handoff_packet_id": final_state.get("handoff_packet_id") or handoff_packet_id,
+        "commit_outcome": final_state.get("commit_outcome"),
+        "post_action_verified": final_state.get("post_action_verified"),
+        "manager_id": manager_id,
+        "manager_note": manager_note,
     }
     await queue.append_event(job.id, "final", result)
     await queue.complete_job(job.id, result=result, final_status="DONE")
