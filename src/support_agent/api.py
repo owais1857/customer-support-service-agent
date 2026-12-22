@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -23,9 +24,14 @@ from support_agent.config import Settings, get_settings
 from support_agent.db.connection import format_utc, init_db, open_connection
 from support_agent.db.queue import JobQueueRepository, UserRole
 
+logger = logging.getLogger("support_agent.api")
+
 WEB_INDEX_PATH = Path(__file__).parent / "web" / "index.html"
 WEB_MANAGER_PATH = Path(__file__).parent / "web" / "manager.html"
 TERMINAL_JOB_STATUSES = {"DONE", "PAUSED_HITL", "FAILED"}
+_DEFAULT_DEV_AUTH_SECRET = (
+    Settings.model_fields["auth_token_secret"].default.get_secret_value()
+)
 
 
 class ChatRequest(BaseModel):
@@ -198,6 +204,14 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if (
+            active_settings.auth_token_secret.get_secret_value()
+            == _DEFAULT_DEV_AUTH_SECRET
+        ):
+            logger.warning(
+                "AUTH_TOKEN_SECRET is using the local-dev fallback default. "
+                "Set a random 32-byte hex secret in .env."
+            )
         await init_db(
             active_settings.store_db_path,
             busy_timeout_ms=active_settings.sqlite_busy_timeout_ms,
@@ -454,6 +468,7 @@ def create_app(
             effective_customer_id = (
                 session.actor_id if session.role == "customer" else None
             )
+
         async with open_connection(
             active_settings.store_db_path,
             active_settings.sqlite_busy_timeout_ms,
