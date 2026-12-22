@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     auto_refund_max_cents: int = 5000
     refund_velocity_window_days: int = 90
     refund_velocity_max_auto_refunds: int = 2
+    confirmation_max_reprompts: int = 1
 
     # 2-Model Gemini cascade & resilience settings
     gemini_api_key: SecretStr | None = None

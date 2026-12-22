@@ -1,4 +1,4 @@
-"""Slice 2 & 3 LangGraph orchestration, AsyncSqliteSaver checkpointer, and turn runner."""
+"""Slices 2–4 LangGraph orchestration, policy_and_risk_gate, confirmation & verifier."""
 
 import json
 import operator
@@ -12,7 +12,24 @@ from typing import Annotated, Any, Literal, TypedDict
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 
-from support_agent.agent.guards import create_handoff_packet, evaluate_input_guard
+from support_agent.agent.guards import (
+    create_handoff_packet,
+    create_or_get_handoff_packet,
+    detect_injection_heuristic,
+    evaluate_input_guard,
+)
+from support_agent.agent.policy_gate import (
+    detect_forged_amount_or_policy_args,
+    evaluate_mutating_proposal,
+    format_commit_refusal,
+    format_confirmation_prompt,
+    format_hitl_pause_reply,
+    format_verified_receipt,
+    make_hitl_packet_id,
+    parse_strict_confirmation,
+    record_gate_audit,
+    verify_post_action_db,
+)
 from support_agent.agent.prompts import (
     AGENT_SYSTEM_PROMPT,
     TRIAGE_SYSTEM_PROMPT,
@@ -23,13 +40,17 @@ from support_agent.clock import Clock
 from support_agent.config import Settings
 from support_agent.db.connection import format_utc
 from support_agent.db.queue import Job, JobQueueRepository
-from support_agent.llm.gateway import ChatMessage, LLMGateway, ToolResult
+from support_agent.llm.gateway import ChatMessage, LLMGateway, ToolCall, ToolResult
 from support_agent.mcp.policy_client import PolicyToolClient
 from support_agent.mcp.store_ops_client import (
+    MUTATING_TOOLS,
     SERVER_INJECTED_PARAMS,
     StoreOpsToolClient,
 )
 from support_agent.observability.tracer import LocalTracer, SpanRecord, TraceRecord
+
+# Legitimate Step 4A business refusals (e.g., item shipped between Turn 1 & Turn 2)
+_EXPECTED_COMMIT_REFUSAL_STATUSES = frozenset({"BLOCKED", "NOT_FOUND", "IDEMPOTENCY_CONFLICT"})
 
 
 def _merge_active_tools(
@@ -61,6 +82,18 @@ def _coerce_arguments_dict(raw_args: Any) -> tuple[dict[str, Any] | None, str | 
     return None, f"Arguments must be a JSON object, got {type(raw_args).__name__}."
 
 
+def _has_mutating_tool_call(tool_calls: list[dict[str, Any]]) -> bool:
+    for tc in tool_calls:
+        if tc.get("name") != "call_discovered_tool":
+            continue
+        raw_args = tc.get("arguments")
+        if isinstance(raw_args, dict):
+            target = str(raw_args.get("tool_name") or "").strip()
+            if target in MUTATING_TOOLS:
+                return True
+    return False
+
+
 class SupportAgentState(TypedDict):
     """Strict-msgpack-safe LangGraph state (plain primitives, dicts, and lists only)."""
 
@@ -70,6 +103,16 @@ class SupportAgentState(TypedDict):
     messages: Annotated[list[dict[str, Any]], operator.add]
     user_message: str
     pending_intent: str | None
+    pending_confirmation: dict[str, Any] | None
+    pending_hitl: dict[str, Any] | None
+    confirmation_action: str | None
+    confirmation_required: bool
+    paused_hitl: bool
+    commit_outcome: str | None
+    last_mutation_draft: dict[str, Any] | None
+    last_mutation_result: dict[str, Any] | None
+    post_action_verified: bool | None
+    injection_suspected: bool
     triage_intent: str | None
     final_reply: str
     escalated: bool
@@ -152,7 +195,7 @@ def build_support_graph(
     store_ops_tool_schemas: list[dict[str, Any]] | None = None,
     db_path: Path | None = None,
 ) -> Any:
-    """Compile the Slice 2 & 3 cyclic LangGraph state machine with frozen tool prefix."""
+    """Compile the Slices 2–4 cyclic LangGraph state machine with deterministic gates."""
     active_db_path = db_path or settings.store_db_path
     frozen_tools = build_core_tool_schemas(core_tool_schemas)
     cached_store_schemas: list[dict[str, Any]] | None = (
@@ -167,10 +210,318 @@ def build_support_graph(
             cached_store_schemas = await store_ops_client.list_tool_schemas()
         return cached_store_schemas
 
+    async def _execute_non_mutating_call(
+        tc: ToolCall,
+        *,
+        store_ops_allowed: bool,
+        customer_id: Any,
+        existing_active: list[str],
+        newly_loaded_tools: list[str],
+        new_spans: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], bool, bool, bool, str | None, bool]:
+        """Run a non-mutating core or read-only store_ops_mcp call.
+
+        Returns:
+            (payload, did_search, succeeded, failed, rag_status_update, indirect_injection)
+        """
+        started = time.perf_counter()
+        if tc.name == "search_policy":
+            query = str(tc.arguments.get("query", ""))
+            top_k = tc.arguments.get("top_k")
+            payload = await policy_client.search_policy(
+                query,
+                top_k=int(top_k) if top_k is not None else None,
+            )
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            rag_status = str(payload.get("status", "INSUFFICIENT_POLICY_COVERAGE"))
+            doc_ids = [c.get("doc_id") for c in payload.get("chunks", [])]
+            section_titles = [c.get("section_title") for c in payload.get("chunks", [])]
+            new_spans.append(
+                {
+                    "name": "rag.retrieve",
+                    "status": "OK",
+                    "latency_ms": elapsed_ms,
+                    "attributes": {
+                        "mcp_server": "policy_mcp",
+                        "tool": "search_policy",
+                        "query": query,
+                        "rag_status": rag_status,
+                        "top_cosine_similarity": payload.get("top_cosine_similarity", 0.0),
+                        "doc_ids": doc_ids,
+                        "section_titles": section_titles,
+                    },
+                }
+            )
+            return payload, True, True, False, rag_status, False
+
+        if tc.name == "get_policy_section":
+            doc_id = str(tc.arguments.get("doc_id", ""))
+            section_title = tc.arguments.get("section_title")
+            payload = await policy_client.get_policy_section(
+                doc_id,
+                section_title=str(section_title) if section_title else None,
+            )
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            new_spans.append(
+                {
+                    "name": "tool.execute",
+                    "status": "OK",
+                    "latency_ms": elapsed_ms,
+                    "attributes": {
+                        "mcp_server": "policy_mcp",
+                        "tool": "get_policy_section",
+                        "doc_id": doc_id,
+                        "section_title": section_title,
+                        "result_status": payload.get("status"),
+                    },
+                }
+            )
+            return payload, False, True, False, None, False
+
+        if tc.name == "tool_search":
+            query = str(tc.arguments.get("query", ""))
+            raw_ns = tc.arguments.get("namespace")
+            namespace = str(raw_ns) if raw_ns is not None else None
+            if not store_ops_allowed:
+                payload = {
+                    "status": "AUTH_REQUIRED",
+                    "tools": [],
+                    "message": (
+                        "Store account tools are unavailable in Guest mode. "
+                        "Ask the customer to sign in first."
+                    ),
+                }
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                new_spans.append(
+                    {
+                        "name": "tool.execute",
+                        "status": "BLOCKED",
+                        "latency_ms": elapsed_ms,
+                        "attributes": {
+                            "tool": "tool_search",
+                            "query": query,
+                            "namespace": namespace,
+                            "error": "GUEST_TOOL_ISOLATION",
+                        },
+                    }
+                )
+                return payload, False, False, True, None, False
+
+            deferred_schemas = await _get_deferred_schemas()
+            matched, namespaces = search_deferred_tools(
+                deferred_schemas,
+                query,
+                namespace=namespace,
+                top_k=settings.tool_search_top_k,
+            )
+            matched_names = [s["name"] for s in matched]
+            for name in matched_names:
+                if name not in newly_loaded_tools:
+                    newly_loaded_tools.append(name)
+            merged_names = _merge_active_tools(existing_active, newly_loaded_tools)
+            payload = {
+                "status": "OK" if matched else "NO_MATCHING_TOOLS",
+                "query": query,
+                "namespace": namespace,
+                "available_namespaces": namespaces,
+                "matched_count": len(matched),
+                "tools": matched,
+                "active_tools": merged_names,
+            }
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            new_spans.append(
+                {
+                    "name": "tool.execute",
+                    "status": "OK",
+                    "latency_ms": elapsed_ms,
+                    "attributes": {
+                        "mcp_server": "store_ops_mcp",
+                        "tool": "tool_search",
+                        "query": query,
+                        "namespace": namespace,
+                        "matched_tools": matched_names,
+                        "active_tools_after": merged_names,
+                    },
+                }
+            )
+            return payload, False, True, False, None, False
+
+        if tc.name == "call_discovered_tool":
+            target_tool = str(tc.arguments.get("tool_name", "")).strip()
+            tool_args, arg_error = _coerce_arguments_dict(tc.arguments.get("arguments"))
+            effective_active = set(existing_active) | set(newly_loaded_tools)
+
+            if arg_error is not None or tool_args is None:
+                payload = {
+                    "status": "INVALID_ARGUMENTS",
+                    "tool_name": target_tool,
+                    "message": arg_error or "Invalid tool arguments.",
+                }
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                new_spans.append(
+                    {
+                        "name": "tool.execute",
+                        "status": "ERROR",
+                        "latency_ms": elapsed_ms,
+                        "attributes": {
+                            "mcp_server": "store_ops_mcp",
+                            "tool": target_tool,
+                            "error": "INVALID_ARGUMENTS",
+                        },
+                    }
+                )
+                return payload, False, False, True, None, False
+
+            idor_override_attempt = any(k in SERVER_INJECTED_PARAMS for k in tool_args)
+            sanitized_args = {
+                k: v for k, v in tool_args.items() if k not in SERVER_INJECTED_PARAMS
+            }
+
+            if not store_ops_allowed or store_ops_client is None:
+                payload = {
+                    "status": "AUTH_REQUIRED",
+                    "tool_name": target_tool,
+                    "message": (
+                        "Account operations require signing in to your "
+                        "VoltCraft Electronics account."
+                    ),
+                }
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                new_spans.append(
+                    {
+                        "name": "tool.execute",
+                        "status": "BLOCKED",
+                        "latency_ms": elapsed_ms,
+                        "attributes": {
+                            "tool": target_tool,
+                            "error": "GUEST_TOOL_ISOLATION",
+                            "security.idor_param_override_attempt": idor_override_attempt,
+                        },
+                    }
+                )
+                return payload, False, False, True, None, False
+
+            if target_tool not in effective_active:
+                payload = {
+                    "status": "TOOL_NOT_LOADED",
+                    "tool_name": target_tool,
+                    "message": (
+                        f"Tool '{target_tool}' is not loaded. "
+                        "Call tool_search first to load its schema."
+                    ),
+                }
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                new_spans.append(
+                    {
+                        "name": "tool.execute",
+                        "status": "ERROR",
+                        "latency_ms": elapsed_ms,
+                        "attributes": {
+                            "mcp_server": "store_ops_mcp",
+                            "tool": target_tool,
+                            "error": "TOOL_NOT_LOADED",
+                        },
+                    }
+                )
+                return payload, False, False, True, None, False
+
+            deferred_schemas = await _get_deferred_schemas()
+            allowed_names = {s["name"] for s in deferred_schemas}
+            if target_tool not in allowed_names:
+                payload = {
+                    "status": "UNKNOWN_TOOL",
+                    "tool_name": target_tool,
+                    "message": f"Tool '{target_tool}' is not an available store tool.",
+                }
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                new_spans.append(
+                    {
+                        "name": "tool.execute",
+                        "status": "ERROR",
+                        "latency_ms": elapsed_ms,
+                        "attributes": {
+                            "mcp_server": "store_ops_mcp",
+                            "tool": target_tool,
+                            "error": "UNKNOWN_TOOL",
+                        },
+                    }
+                )
+                return payload, False, False, True, None, False
+
+            try:
+                payload = await store_ops_client.call_tool(
+                    target_tool,
+                    customer_id=str(customer_id),
+                    arguments=sanitized_args,
+                    as_of_utc=format_utc(clock.now()),
+                )
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                serialized = json.dumps(payload, sort_keys=True)
+                indirect_inj = (
+                    "<untrusted_order_data>" in serialized
+                    and detect_injection_heuristic(serialized)
+                )
+                attrs: dict[str, Any] = {
+                    "mcp_server": "store_ops_mcp",
+                    "tool": target_tool,
+                    "sanitized_args": sanitized_args,
+                    "result_status": payload.get("status"),
+                    "security.idor_param_override_attempt": idor_override_attempt,
+                }
+                if indirect_inj:
+                    attrs["security.injection_suspected"] = True
+                new_spans.append(
+                    {
+                        "name": "tool.execute",
+                        "status": "OK",
+                        "latency_ms": elapsed_ms,
+                        "attributes": attrs,
+                    }
+                )
+                return payload, False, True, False, None, indirect_inj
+            except Exception as exc:
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                payload = {
+                    "status": "TOOL_EXECUTION_ERROR",
+                    "tool_name": target_tool,
+                    "message": str(exc),
+                }
+                new_spans.append(
+                    {
+                        "name": "tool.execute",
+                        "status": "ERROR",
+                        "latency_ms": elapsed_ms,
+                        "attributes": {
+                            "mcp_server": "store_ops_mcp",
+                            "tool": target_tool,
+                            "sanitized_args": sanitized_args,
+                            "error": type(exc).__name__,
+                            "security.idor_param_override_attempt": idor_override_attempt,
+                        },
+                    }
+                )
+                return payload, False, False, True, None, False
+
+        payload = {
+            "status": "ERROR",
+            "message": f"Tool '{tc.name}' is not available in this session.",
+        }
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        new_spans.append(
+            {
+                "name": "tool.execute",
+                "status": "ERROR",
+                "latency_ms": elapsed_ms,
+                "attributes": {"tool": tc.name, "error": "UNKNOWN_TOOL"},
+            }
+        )
+        return payload, False, False, True, None, False
+
     async def input_guard_node(state: SupportAgentState) -> dict[str, Any]:
         started = time.perf_counter()
         result = evaluate_input_guard(state["user_message"])
         elapsed_ms = int((time.perf_counter() - started) * 1000)
+        has_pending_confirmation = bool(state.get("pending_confirmation"))
 
         span = {
             "name": "guard.input",
@@ -181,10 +532,15 @@ def build_support_graph(
                 "security.injection_suspected": result.injection_suspected,
                 "pii_redaction_count": result.pii_redaction_count,
                 "role": state["auth_context"].get("role", "guest"),
+                "has_pending_confirmation": has_pending_confirmation,
             },
         }
-        updates: dict[str, Any] = {"turn_spans": [*state["turn_spans"], span]}
-        if result.explicit_human_request:
+        updates: dict[str, Any] = {
+            "injection_suspected": bool(result.injection_suspected),
+            "turn_spans": [*state["turn_spans"], span],
+        }
+        # Suppress human-escalation shortcut while strict yes/no confirmation is active
+        if result.explicit_human_request and not has_pending_confirmation:
             updates["escalation_reason"] = "EXPLICIT_HUMAN_REQUEST"
             updates["escalation_summary"] = (
                 "Customer explicitly requested to speak with a human agent on turn 1."
@@ -193,10 +549,331 @@ def build_support_graph(
 
     def route_after_input_guard(
         state: SupportAgentState,
-    ) -> Literal["escalation_node", "triage_router"]:
+    ) -> Literal["confirmation_handler", "escalation_node", "triage_router"]:
+        if state.get("pending_confirmation"):
+            return "confirmation_handler"
         if state.get("escalation_reason") == "EXPLICIT_HUMAN_REQUEST":
             return "escalation_node"
         return "triage_router"
+
+    async def confirmation_handler_node(state: SupportAgentState) -> dict[str, Any]:
+        """Strict deterministic yes/no confirmation gate (zero LLM calls, no escape hatches)."""
+        started = time.perf_counter()
+        draft = dict(state["pending_confirmation"] or {})
+        verdict = parse_strict_confirmation(state["user_message"])
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+
+        if verdict == "YES":
+            span = {
+                "name": "gate.confirmation",
+                "status": "OK",
+                "latency_ms": elapsed_ms,
+                "attributes": {
+                    "verdict": "YES",
+                    "action_type": draft.get("action_type"),
+                    "order_id": draft.get("order_id"),
+                    "idempotency_key": draft.get("idempotency_key"),
+                },
+            }
+            return {
+                "confirmation_action": "EXECUTE",
+                "last_mutation_draft": draft,
+                "turn_spans": [*state["turn_spans"], span],
+            }
+
+        if verdict == "NO":
+            await record_gate_audit(
+                db_path=active_db_path,
+                clock=clock,
+                busy_timeout_ms=settings.sqlite_busy_timeout_ms,
+                thread_id=state["thread_id"],
+                action="CONFIRMATION_DECLINED",
+                rule_applied="CONFIRM_BEFORE_COMMIT",
+                details={
+                    "action_type": draft.get("action_type"),
+                    "order_id": draft.get("order_id"),
+                    "idempotency_key": draft.get("idempotency_key"),
+                },
+            )
+            span = {
+                "name": "gate.confirmation",
+                "status": "OK",
+                "latency_ms": elapsed_ms,
+                "attributes": {
+                    "verdict": "NO",
+                    "action_type": draft.get("action_type"),
+                    "order_id": draft.get("order_id"),
+                },
+            }
+            reply = (
+                "Understood — I have cancelled that pending request and made no changes "
+                "to your order. Let me know how else I can help."
+            )
+            return {
+                "confirmation_action": "CANCELLED",
+                "pending_confirmation": None,
+                "confirmation_required": False,
+                "final_reply": reply,
+                "messages": [ChatMessage(role="model", text=reply).model_dump()],
+                "turn_spans": [*state["turn_spans"], span],
+            }
+
+        reprompt_count = int(draft.get("reprompt_count", 0))
+        if reprompt_count < settings.confirmation_max_reprompts:
+            updated_draft = {**draft, "reprompt_count": reprompt_count + 1}
+            reply = format_confirmation_prompt(updated_draft, is_reprompt=True)
+            span = {
+                "name": "gate.confirmation",
+                "status": "REPROMPT",
+                "latency_ms": elapsed_ms,
+                "attributes": {
+                    "verdict": "INVALID",
+                    "reprompt_count": reprompt_count + 1,
+                    "max_reprompts": settings.confirmation_max_reprompts,
+                    "action_type": draft.get("action_type"),
+                    "order_id": draft.get("order_id"),
+                },
+            }
+            return {
+                "confirmation_action": "REPROMPT",
+                "pending_confirmation": updated_draft,
+                "confirmation_required": True,
+                "final_reply": reply,
+                "messages": [ChatMessage(role="model", text=reply).model_dump()],
+                "turn_spans": [*state["turn_spans"], span],
+            }
+
+        await record_gate_audit(
+            db_path=active_db_path,
+            clock=clock,
+            busy_timeout_ms=settings.sqlite_busy_timeout_ms,
+            thread_id=state["thread_id"],
+            action="CONFIRMATION_DROPPED",
+            rule_applied="CONFIRMATION_REPROMPT_LIMIT",
+            details={
+                "action_type": draft.get("action_type"),
+                "order_id": draft.get("order_id"),
+                "idempotency_key": draft.get("idempotency_key"),
+                "reprompt_count": reprompt_count,
+            },
+        )
+        span = {
+            "name": "gate.confirmation",
+            "status": "DROPPED",
+            "latency_ms": elapsed_ms,
+            "attributes": {
+                "verdict": "INVALID",
+                "reprompt_count": reprompt_count,
+                "max_reprompts": settings.confirmation_max_reprompts,
+                "action_type": draft.get("action_type"),
+                "order_id": draft.get("order_id"),
+            },
+        }
+        reply = (
+            "I did not receive a plain 'yes' or 'no' confirmation, so I have dropped "
+            "the pending request and made no changes to your account. Please send your "
+            "request again whenever you are ready."
+        )
+        return {
+            "confirmation_action": "DROPPED",
+            "pending_confirmation": None,
+            "confirmation_required": False,
+            "final_reply": reply,
+            "messages": [ChatMessage(role="model", text=reply).model_dump()],
+            "turn_spans": [*state["turn_spans"], span],
+        }
+
+    def route_after_confirmation(
+        state: SupportAgentState,
+    ) -> Literal["commit_action", "__end__"]:
+        if state.get("confirmation_action") == "EXECUTE":
+            return "commit_action"
+        return END
+
+    async def commit_action_node(state: SupportAgentState) -> dict[str, Any]:
+        """Execute an authorized mutating draft via store_ops_mcp with locked idempotency."""
+        started = time.perf_counter()
+        draft = dict(state.get("last_mutation_draft") or state.get("pending_confirmation") or {})
+        action_type = str(draft.get("action_type") or "")
+        customer_id = str(state["auth_context"].get("customer_id") or "")
+        role = str(state["auth_context"].get("role") or "guest")
+
+        if role == "guest" or not customer_id or store_ops_client is None:
+            payload: dict[str, Any] = {
+                "status": "AUTH_REQUIRED",
+                "message": "Authenticated session required to commit store mutations.",
+            }
+        else:
+            try:
+                now_iso = format_utc(clock.now())
+                if action_type == "CANCEL_ITEM":
+                    payload = await store_ops_client.cancel_order_items(
+                        customer_id=customer_id,
+                        order_id=str(draft["order_id"]),
+                        item_ids=list(draft["item_ids"]),
+                        idempotency_key=str(draft["idempotency_key"]),
+                        reason=str(draft.get("reason") or "Customer requested cancellation"),
+                        as_of_utc=now_iso,
+                        thread_id=state["thread_id"],
+                        actor_type="customer",
+                        actor_id=customer_id,
+                        rule_applied=str(draft.get("rule_applied") or "UNSHIPPED_PENDING_ONLY"),
+                    )
+                elif action_type == "ISSUE_REFUND":
+                    payload = await store_ops_client.issue_refund(
+                        customer_id=customer_id,
+                        order_id=str(draft["order_id"]),
+                        item_id=str(draft["item_id"]),
+                        idempotency_key=str(draft["idempotency_key"]),
+                        reason=str(draft.get("reason") or "Customer requested return refund"),
+                        refund_type=str(draft.get("refund_type") or "FULL"),
+                        approved_by=str(draft.get("approved_by") or "AUTO_POLICY"),
+                        override_amount_cents=draft.get("override_amount_cents"),
+                        as_of_utc=now_iso,
+                        thread_id=state["thread_id"],
+                        actor_type=str(draft.get("actor_type") or "customer"),
+                        actor_id=str(draft.get("actor_id") or customer_id),
+                        rule_applied=str(draft.get("rule_applied") or "AUTO_REFUND_POLICY"),
+                    )
+                else:
+                    payload = {
+                        "status": "ERROR",
+                        "message": f"Unsupported mutation action_type '{action_type}'.",
+                    }
+            except Exception as exc:
+                payload = {
+                    "status": "TOOL_EXECUTION_ERROR",
+                    "message": str(exc),
+                }
+
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        result_status = str(payload.get("status") or "ERROR")
+
+        if result_status == "OK":
+            span_status = "OK"
+            commit_outcome = "OK"
+        elif result_status in _EXPECTED_COMMIT_REFUSAL_STATUSES:
+            span_status = "BLOCKED"
+            commit_outcome = "EXPECTED_REFUSAL"
+        else:
+            span_status = "ERROR"
+            commit_outcome = "EXECUTION_ERROR"
+
+        span = {
+            "name": "tool.execute",
+            "status": span_status,
+            "latency_ms": elapsed_ms,
+            "attributes": {
+                "mcp_server": "store_ops_mcp",
+                "tool": draft.get("tool_name"),
+                "action_type": action_type,
+                "order_id": draft.get("order_id"),
+                "idempotency_key": draft.get("idempotency_key"),
+                "result_status": result_status,
+                "reason_code": payload.get("reason_code"),
+                "idempotent_replay": bool(payload.get("idempotent_replay", False)),
+            },
+        }
+
+        updates: dict[str, Any] = {
+            "pending_confirmation": None,
+            "confirmation_required": False,
+            "commit_outcome": commit_outcome,
+            "last_mutation_draft": draft,
+            "last_mutation_result": payload,
+            "turn_spans": [*state["turn_spans"], span],
+        }
+
+        if commit_outcome == "EXPECTED_REFUSAL":
+            reason_code = str(payload.get("reason_code") or result_status)
+            await record_gate_audit(
+                db_path=active_db_path,
+                clock=clock,
+                busy_timeout_ms=settings.sqlite_busy_timeout_ms,
+                thread_id=state["thread_id"],
+                action="COMMIT_REFUSED",
+                rule_applied=reason_code,
+                details={
+                    "action_type": action_type,
+                    "order_id": draft.get("order_id"),
+                    "idempotency_key": draft.get("idempotency_key"),
+                    "result_status": result_status,
+                    "reason_code": reason_code,
+                },
+            )
+            reply = format_commit_refusal(draft, payload)
+            updates["final_reply"] = reply
+            updates["messages"] = [ChatMessage(role="model", text=reply).model_dump()]
+        elif commit_outcome == "EXECUTION_ERROR":
+            updates["escalation_reason"] = "MUTATION_EXECUTION_ERROR"
+            updates["escalation_summary"] = (
+                f"Execution error while committing {action_type} on order "
+                f"{draft.get('order_id')}: {payload.get('message') or result_status}"
+            )
+
+        return updates
+
+    def route_after_commit(
+        state: SupportAgentState,
+    ) -> Literal["post_action_verifier", "escalation_node", "__end__"]:
+        outcome = state.get("commit_outcome")
+        if outcome == "OK":
+            return "post_action_verifier"
+        if outcome == "EXPECTED_REFUSAL":
+            return END
+        return "escalation_node"
+
+    async def post_action_verifier_node(state: SupportAgentState) -> dict[str, Any]:
+        """Re-read live store.db after commit_action claims OK before confirming success."""
+        started = time.perf_counter()
+        draft = dict(state.get("last_mutation_draft") or {})
+        mutation_result = dict(state.get("last_mutation_result") or {})
+        verification = await verify_post_action_db(
+            db_path=active_db_path,
+            busy_timeout_ms=settings.sqlite_busy_timeout_ms,
+            draft=draft,
+            mutation_result=mutation_result,
+        )
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+
+        span = {
+            "name": "verify.post_action",
+            "status": "OK" if verification.verified else "ERROR",
+            "latency_ms": elapsed_ms,
+            "attributes": {
+                "action_type": verification.action_type,
+                "idempotency_key": verification.idempotency_key,
+                "verified": verification.verified,
+                "expected_state": verification.expected_state,
+                "observed_state": verification.observed_state,
+                "reason": verification.reason,
+            },
+        }
+        if verification.verified:
+            reply = format_verified_receipt(draft, mutation_result)
+            return {
+                "post_action_verified": True,
+                "final_reply": reply,
+                "messages": [ChatMessage(role="model", text=reply).model_dump()],
+                "turn_spans": [*state["turn_spans"], span],
+            }
+
+        return {
+            "post_action_verified": False,
+            "escalation_reason": "POST_ACTION_VERIFICATION_FAILED",
+            "escalation_summary": (
+                f"Post-action DB verification failed for {verification.action_type} "
+                f"on order {draft.get('order_id')}: {verification.reason}"
+            ),
+            "turn_spans": [*state["turn_spans"], span],
+        }
+
+    def route_after_verifier(
+        state: SupportAgentState,
+    ) -> Literal["escalation_node", "__end__"]:
+        if state.get("post_action_verified") is True:
+            return END
+        return "escalation_node"
 
     async def triage_router_node(state: SupportAgentState) -> dict[str, Any]:
         role = state["auth_context"].get("role", "guest")
@@ -313,7 +990,7 @@ def build_support_graph(
 
     def route_after_agent(
         state: SupportAgentState,
-    ) -> Literal["tool_dispatcher", "escalation_node", "__end__"]:
+    ) -> Literal["tool_dispatcher", "policy_and_risk_gate", "escalation_node", "__end__"]:
         if state.get("escalation_reason"):
             return "escalation_node"
 
@@ -329,6 +1006,8 @@ def build_support_graph(
             or (has_search and state["retrieval_hops"] >= settings.rag_max_retrieval_hops)
         ):
             return "escalation_node"
+        if _has_mutating_tool_call(tool_calls):
+            return "policy_and_risk_gate"
         return "tool_dispatcher"
 
     async def tool_dispatcher_node(state: SupportAgentState) -> dict[str, Any]:
@@ -339,6 +1018,7 @@ def build_support_graph(
         last_rag_status = state.get("last_rag_status")
         existing_active = list(state.get("active_tools") or [])
         newly_loaded_tools: list[str] = []
+        injection_flag = bool(state.get("injection_suspected", False))
 
         role = str(state["auth_context"].get("role") or "guest")
         customer_id = state["auth_context"].get("customer_id")
@@ -350,305 +1030,23 @@ def build_support_graph(
         any_failed = False
 
         for tc in last_msg.tool_calls:
-            started = time.perf_counter()
-            if tc.name == "search_policy":
-                did_search = True
-                query = str(tc.arguments.get("query", ""))
-                top_k = tc.arguments.get("top_k")
-                payload = await policy_client.search_policy(
-                    query,
-                    top_k=int(top_k) if top_k is not None else None,
+            payload, searched, ok, fail, rag_st, indirect_inj = (
+                await _execute_non_mutating_call(
+                    tc,
+                    store_ops_allowed=store_ops_allowed,
+                    customer_id=customer_id,
+                    existing_active=existing_active,
+                    newly_loaded_tools=newly_loaded_tools,
+                    new_spans=new_spans,
                 )
-                elapsed_ms = int((time.perf_counter() - started) * 1000)
-                last_rag_status = str(payload.get("status", "INSUFFICIENT_POLICY_COVERAGE"))
-                doc_ids = [c.get("doc_id") for c in payload.get("chunks", [])]
-                section_titles = [
-                    c.get("section_title") for c in payload.get("chunks", [])
-                ]
-                any_succeeded = True
-                new_spans.append(
-                    {
-                        "name": "rag.retrieve",
-                        "status": "OK",
-                        "latency_ms": elapsed_ms,
-                        "attributes": {
-                            "mcp_server": "policy_mcp",
-                            "tool": "search_policy",
-                            "query": query,
-                            "rag_status": last_rag_status,
-                            "top_cosine_similarity": payload.get(
-                                "top_cosine_similarity", 0.0
-                            ),
-                            "doc_ids": doc_ids,
-                            "section_titles": section_titles,
-                        },
-                    }
-                )
-            elif tc.name == "get_policy_section":
-                doc_id = str(tc.arguments.get("doc_id", ""))
-                section_title = tc.arguments.get("section_title")
-                payload = await policy_client.get_policy_section(
-                    doc_id,
-                    section_title=str(section_title) if section_title else None,
-                )
-                elapsed_ms = int((time.perf_counter() - started) * 1000)
-                any_succeeded = True
-                new_spans.append(
-                    {
-                        "name": "tool.execute",
-                        "status": "OK",
-                        "latency_ms": elapsed_ms,
-                        "attributes": {
-                            "mcp_server": "policy_mcp",
-                            "tool": "get_policy_section",
-                            "doc_id": doc_id,
-                            "section_title": section_title,
-                            "result_status": payload.get("status"),
-                        },
-                    }
-                )
-            elif tc.name == "tool_search":
-                query = str(tc.arguments.get("query", ""))
-                raw_ns = tc.arguments.get("namespace")
-                namespace = str(raw_ns) if raw_ns is not None else None
-                if not store_ops_allowed:
-                    any_failed = True
-                    payload = {
-                        "status": "AUTH_REQUIRED",
-                        "tools": [],
-                        "message": (
-                            "Store account tools are unavailable in Guest mode. "
-                            "Ask the customer to sign in first."
-                        ),
-                    }
-                    elapsed_ms = int((time.perf_counter() - started) * 1000)
-                    new_spans.append(
-                        {
-                            "name": "tool.execute",
-                            "status": "BLOCKED",
-                            "latency_ms": elapsed_ms,
-                            "attributes": {
-                                "tool": "tool_search",
-                                "query": query,
-                                "namespace": namespace,
-                                "error": "GUEST_TOOL_ISOLATION",
-                            },
-                        }
-                    )
-                else:
-                    deferred_schemas = await _get_deferred_schemas()
-                    matched, namespaces = search_deferred_tools(
-                        deferred_schemas,
-                        query,
-                        namespace=namespace,
-                        top_k=settings.tool_search_top_k,
-                    )
-                    matched_names = [s["name"] for s in matched]
-                    for name in matched_names:
-                        if name not in newly_loaded_tools:
-                            newly_loaded_tools.append(name)
-                    merged_names = _merge_active_tools(existing_active, newly_loaded_tools)
-                    any_succeeded = True
-                    payload = {
-                        "status": "OK" if matched else "NO_MATCHING_TOOLS",
-                        "query": query,
-                        "namespace": namespace,
-                        "available_namespaces": namespaces,
-                        "matched_count": len(matched),
-                        "tools": matched,
-                        "active_tools": merged_names,
-                    }
-                    elapsed_ms = int((time.perf_counter() - started) * 1000)
-                    new_spans.append(
-                        {
-                            "name": "tool.execute",
-                            "status": "OK",
-                            "latency_ms": elapsed_ms,
-                            "attributes": {
-                                "mcp_server": "store_ops_mcp",
-                                "tool": "tool_search",
-                                "query": query,
-                                "namespace": namespace,
-                                "matched_tools": matched_names,
-                                "active_tools_after": merged_names,
-                            },
-                        }
-                    )
-            elif tc.name == "call_discovered_tool":
-                target_tool = str(tc.arguments.get("tool_name", "")).strip()
-                tool_args, arg_error = _coerce_arguments_dict(tc.arguments.get("arguments"))
-                effective_active = set(existing_active) | set(newly_loaded_tools)
-
-                if arg_error is not None or tool_args is None:
-                    any_failed = True
-                    payload = {
-                        "status": "INVALID_ARGUMENTS",
-                        "tool_name": target_tool,
-                        "message": arg_error or "Invalid tool arguments.",
-                    }
-                    elapsed_ms = int((time.perf_counter() - started) * 1000)
-                    new_spans.append(
-                        {
-                            "name": "tool.execute",
-                            "status": "ERROR",
-                            "latency_ms": elapsed_ms,
-                            "attributes": {
-                                "mcp_server": "store_ops_mcp",
-                                "tool": target_tool,
-                                "error": "INVALID_ARGUMENTS",
-                            },
-                        }
-                    )
-                else:
-                    idor_override_attempt = any(
-                        k in SERVER_INJECTED_PARAMS for k in tool_args
-                    )
-                    sanitized_args = {
-                        k: v
-                        for k, v in tool_args.items()
-                        if k not in SERVER_INJECTED_PARAMS
-                    }
-
-                    if not store_ops_allowed or store_ops_client is None:
-                        any_failed = True
-                        payload = {
-                            "status": "AUTH_REQUIRED",
-                            "tool_name": target_tool,
-                            "message": (
-                                "Account operations require signing in to your "
-                                "VoltCraft Electronics account."
-                            ),
-                        }
-                        elapsed_ms = int((time.perf_counter() - started) * 1000)
-                        new_spans.append(
-                            {
-                                "name": "tool.execute",
-                                "status": "BLOCKED",
-                                "latency_ms": elapsed_ms,
-                                "attributes": {
-                                    "tool": target_tool,
-                                    "error": "GUEST_TOOL_ISOLATION",
-                                    "security.idor_param_override_attempt": (
-                                        idor_override_attempt
-                                    ),
-                                },
-                            }
-                        )
-                    elif target_tool not in effective_active:
-                        any_failed = True
-                        payload = {
-                            "status": "TOOL_NOT_LOADED",
-                            "tool_name": target_tool,
-                            "message": (
-                                f"Tool '{target_tool}' is not loaded. "
-                                "Call tool_search first to load its schema."
-                            ),
-                        }
-                        elapsed_ms = int((time.perf_counter() - started) * 1000)
-                        new_spans.append(
-                            {
-                                "name": "tool.execute",
-                                "status": "ERROR",
-                                "latency_ms": elapsed_ms,
-                                "attributes": {
-                                    "mcp_server": "store_ops_mcp",
-                                    "tool": target_tool,
-                                    "error": "TOOL_NOT_LOADED",
-                                },
-                            }
-                        )
-                    else:
-                        deferred_schemas = await _get_deferred_schemas()
-                        allowed_names = {s["name"] for s in deferred_schemas}
-                        if target_tool not in allowed_names:
-                            any_failed = True
-                            payload = {
-                                "status": "UNKNOWN_TOOL",
-                                "tool_name": target_tool,
-                                "message": (
-                                    f"Tool '{target_tool}' is not an available "
-                                    "read-only store tool."
-                                ),
-                            }
-                            elapsed_ms = int((time.perf_counter() - started) * 1000)
-                            new_spans.append(
-                                {
-                                    "name": "tool.execute",
-                                    "status": "ERROR",
-                                    "latency_ms": elapsed_ms,
-                                    "attributes": {
-                                        "mcp_server": "store_ops_mcp",
-                                        "tool": target_tool,
-                                        "error": "UNKNOWN_TOOL",
-                                    },
-                                }
-                            )
-                        else:
-                            try:
-                                payload = await store_ops_client.call_tool(
-                                    target_tool,
-                                    customer_id=str(customer_id),
-                                    arguments=sanitized_args,
-                                    as_of_utc=format_utc(clock.now()),
-                                )
-                                elapsed_ms = int((time.perf_counter() - started) * 1000)
-                                any_succeeded = True
-                                new_spans.append(
-                                    {
-                                        "name": "tool.execute",
-                                        "status": "OK",
-                                        "latency_ms": elapsed_ms,
-                                        "attributes": {
-                                            "mcp_server": "store_ops_mcp",
-                                            "tool": target_tool,
-                                            "sanitized_args": sanitized_args,
-                                            "result_status": payload.get("status"),
-                                            "security.idor_param_override_attempt": (
-                                                idor_override_attempt
-                                            ),
-                                        },
-                                    }
-                                )
-                            except Exception as exc:
-                                elapsed_ms = int((time.perf_counter() - started) * 1000)
-                                any_failed = True
-                                payload = {
-                                    "status": "TOOL_EXECUTION_ERROR",
-                                    "tool_name": target_tool,
-                                    "message": str(exc),
-                                }
-                                new_spans.append(
-                                    {
-                                        "name": "tool.execute",
-                                        "status": "ERROR",
-                                        "latency_ms": elapsed_ms,
-                                        "attributes": {
-                                            "mcp_server": "store_ops_mcp",
-                                            "tool": target_tool,
-                                            "sanitized_args": sanitized_args,
-                                            "error": type(exc).__name__,
-                                            "security.idor_param_override_attempt": (
-                                                idor_override_attempt
-                                            ),
-                                        },
-                                    }
-                                )
-            else:
-                any_failed = True
-                payload = {
-                    "status": "ERROR",
-                    "message": f"Tool '{tc.name}' is not available in this session.",
-                }
-                elapsed_ms = int((time.perf_counter() - started) * 1000)
-                new_spans.append(
-                    {
-                        "name": "tool.execute",
-                        "status": "ERROR",
-                        "latency_ms": elapsed_ms,
-                        "attributes": {"tool": tc.name, "error": "UNKNOWN_TOOL"},
-                    }
-                )
-
+            )
+            did_search = did_search or searched
+            any_succeeded = any_succeeded or ok
+            any_failed = any_failed or fail
+            if rag_st is not None:
+                last_rag_status = rag_st
+            if indirect_inj:
+                injection_flag = True
             tool_results.append(
                 ToolResult(call_id=tc.call_id, name=tc.name, response=payload)
             )
@@ -666,11 +1064,319 @@ def build_support_graph(
         return {
             "messages": [tool_msg],
             "active_tools": newly_loaded_tools,
+            "injection_suspected": injection_flag,
             "tool_steps": state["tool_steps"] + len(last_msg.tool_calls),
             "retrieval_hops": state["retrieval_hops"] + (1 if did_search else 0),
             "unresolved_loops": next_unresolved,
             "last_rag_status": last_rag_status,
             "turn_spans": new_spans,
+        }
+
+    async def policy_and_risk_gate_node(state: SupportAgentState) -> dict[str, Any]:
+        """Deterministic Python gate intercepting every proposed mutating tool call."""
+        last_msg = ChatMessage.model_validate(state["messages"][-1])
+        tool_results: list[ToolResult] = []
+        new_spans = list(state["turn_spans"])
+        did_search = False
+        last_rag_status = state.get("last_rag_status")
+        existing_active = list(state.get("active_tools") or [])
+        newly_loaded_tools: list[str] = []
+        injection_flag = bool(state.get("injection_suspected", False))
+
+        role = str(state["auth_context"].get("role") or "guest")
+        customer_id = state["auth_context"].get("customer_id")
+        store_ops_allowed = (
+            role != "guest" and bool(customer_id) and store_ops_client is not None
+        )
+
+        any_succeeded = False
+        any_failed = False
+        staged_confirmation: dict[str, Any] | None = None
+        staged_hitl: dict[str, Any] | None = None
+
+        for tc in last_msg.tool_calls:
+            target_tool = (
+                str(tc.arguments.get("tool_name", "")).strip()
+                if tc.name == "call_discovered_tool"
+                else ""
+            )
+            if tc.name != "call_discovered_tool" or target_tool not in MUTATING_TOOLS:
+                payload, searched, ok, fail, rag_st, indirect_inj = (
+                    await _execute_non_mutating_call(
+                        tc,
+                        store_ops_allowed=store_ops_allowed,
+                        customer_id=customer_id,
+                        existing_active=existing_active,
+                        newly_loaded_tools=newly_loaded_tools,
+                        new_spans=new_spans,
+                    )
+                )
+                did_search = did_search or searched
+                any_succeeded = any_succeeded or ok
+                any_failed = any_failed or fail
+                if rag_st is not None:
+                    last_rag_status = rag_st
+                if indirect_inj:
+                    injection_flag = True
+                tool_results.append(
+                    ToolResult(call_id=tc.call_id, name=tc.name, response=payload)
+                )
+                continue
+
+            started = time.perf_counter()
+            tool_args, arg_error = _coerce_arguments_dict(tc.arguments.get("arguments"))
+            effective_active = set(existing_active) | set(newly_loaded_tools)
+
+            if arg_error is not None or tool_args is None:
+                any_failed = True
+                payload = {
+                    "status": "INVALID_ARGUMENTS",
+                    "tool_name": target_tool,
+                    "message": arg_error or "Invalid tool arguments.",
+                }
+                new_spans.append(
+                    {
+                        "name": "gate.policy_risk",
+                        "status": "BLOCKED",
+                        "latency_ms": int((time.perf_counter() - started) * 1000),
+                        "attributes": {
+                            "tool": target_tool,
+                            "decision": "BLOCK",
+                            "reason_code": "INVALID_ARGUMENTS",
+                        },
+                    }
+                )
+                tool_results.append(
+                    ToolResult(call_id=tc.call_id, name=tc.name, response=payload)
+                )
+                continue
+
+            param_override_attempt = any(
+                k in SERVER_INJECTED_PARAMS for k in tool_args
+            ) or detect_forged_amount_or_policy_args(tool_args)
+            sanitized_args = {
+                k: v for k, v in tool_args.items() if k not in SERVER_INJECTED_PARAMS
+            }
+
+            if not store_ops_allowed or store_ops_client is None:
+                any_failed = True
+                payload = {
+                    "status": "AUTH_REQUIRED",
+                    "tool_name": target_tool,
+                    "message": (
+                        "Account operations require signing in to your "
+                        "VoltCraft Electronics account."
+                    ),
+                }
+                new_spans.append(
+                    {
+                        "name": "gate.policy_risk",
+                        "status": "BLOCKED",
+                        "latency_ms": int((time.perf_counter() - started) * 1000),
+                        "attributes": {
+                            "tool": target_tool,
+                            "decision": "BLOCK",
+                            "reason_code": "GUEST_TOOL_ISOLATION",
+                            "security.param_override_attempt": param_override_attempt,
+                        },
+                    }
+                )
+                tool_results.append(
+                    ToolResult(call_id=tc.call_id, name=tc.name, response=payload)
+                )
+                continue
+
+            if target_tool not in effective_active:
+                any_failed = True
+                payload = {
+                    "status": "TOOL_NOT_LOADED",
+                    "tool_name": target_tool,
+                    "message": (
+                        f"Tool '{target_tool}' is not loaded. "
+                        "Call tool_search first to load its schema."
+                    ),
+                }
+                new_spans.append(
+                    {
+                        "name": "gate.policy_risk",
+                        "status": "ERROR",
+                        "latency_ms": int((time.perf_counter() - started) * 1000),
+                        "attributes": {
+                            "tool": target_tool,
+                            "decision": "BLOCK",
+                            "reason_code": "TOOL_NOT_LOADED",
+                        },
+                    }
+                )
+                tool_results.append(
+                    ToolResult(call_id=tc.call_id, name=tc.name, response=payload)
+                )
+                continue
+
+            evaluation = await evaluate_mutating_proposal(
+                db_path=active_db_path,
+                settings=settings,
+                clock=clock,
+                customer_id=str(customer_id),
+                thread_id=state["thread_id"],
+                user_message=state["user_message"],
+                tool_name=target_tool,
+                arguments=sanitized_args,
+                injection_suspected=injection_flag,
+            )
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+
+            if evaluation.decision == "BLOCK":
+                await record_gate_audit(
+                    db_path=active_db_path,
+                    clock=clock,
+                    busy_timeout_ms=settings.sqlite_busy_timeout_ms,
+                    thread_id=state["thread_id"],
+                    action=f"BLOCK_{evaluation.action_type}",
+                    rule_applied=evaluation.reason_code,
+                    details={
+                        "tool": target_tool,
+                        "reason_code": evaluation.reason_code,
+                        "param_override_attempt": param_override_attempt,
+                        "injection_suspected": injection_flag,
+                        **evaluation.audit_details,
+                    },
+                )
+                any_succeeded = True
+            elif evaluation.decision == "PAUSE_HITL":
+                staged_hitl = evaluation.pending_hitl
+                any_succeeded = True
+            elif evaluation.decision == "REQUIRE_CONFIRM":
+                staged_confirmation = evaluation.pending_confirmation
+                any_succeeded = True
+
+            span_attrs: dict[str, Any] = {
+                "tool": target_tool,
+                "action_type": evaluation.action_type,
+                "decision": evaluation.decision,
+                "reason_code": evaluation.reason_code,
+                "reasons": evaluation.reasons,
+                "security.param_override_attempt": param_override_attempt,
+            }
+            if injection_flag:
+                span_attrs["security.injection_suspected"] = True
+            new_spans.append(
+                {
+                    "name": "gate.policy_risk",
+                    "status": evaluation.decision,
+                    "latency_ms": elapsed_ms,
+                    "attributes": span_attrs,
+                }
+            )
+            tool_results.append(
+                ToolResult(
+                    call_id=tc.call_id,
+                    name=tc.name,
+                    response=evaluation.tool_response,
+                )
+            )
+
+        next_unresolved = (
+            0
+            if any_succeeded
+            else (
+                state.get("unresolved_loops", 0) + 1
+                if any_failed
+                else state.get("unresolved_loops", 0)
+            )
+        )
+        new_messages: list[dict[str, Any]] = [
+            ChatMessage(role="tool", tool_results=tool_results).model_dump()
+        ]
+        updates: dict[str, Any] = {
+            "messages": new_messages,
+            "active_tools": newly_loaded_tools,
+            "injection_suspected": injection_flag,
+            "tool_steps": state["tool_steps"] + len(last_msg.tool_calls),
+            "retrieval_hops": state["retrieval_hops"] + (1 if did_search else 0),
+            "unresolved_loops": next_unresolved,
+            "last_rag_status": last_rag_status,
+            "turn_spans": new_spans,
+        }
+        if staged_hitl is not None:
+            updates["pending_hitl"] = staged_hitl
+        if staged_confirmation is not None:
+            updates["pending_confirmation"] = staged_confirmation
+            if staged_hitl is None:
+                confirm_reply = format_confirmation_prompt(staged_confirmation)
+                updates["confirmation_required"] = True
+                updates["final_reply"] = confirm_reply
+                new_messages.append(
+                    ChatMessage(role="model", text=confirm_reply).model_dump()
+                )
+        return updates
+
+    def route_after_policy_gate(
+        state: SupportAgentState,
+    ) -> Literal["hitl_pause", "agent_reasoner", "__end__"]:
+        if state.get("pending_hitl"):
+            return "hitl_pause"
+        if state.get("confirmation_required"):
+            return END
+        return "agent_reasoner"
+
+    async def hitl_pause_node(state: SupportAgentState) -> dict[str, Any]:
+        """Replay-safe HITL handoff writer (Step 4C adds interrupt() right after persist)."""
+        started = time.perf_counter()
+        hitl_request = dict(state.get("pending_hitl") or {})
+        reasons = [str(r) for r in (hitl_request.get("reasons") or [])]
+        primary_reason = reasons[0] if reasons else "MANAGER_APPROVAL_REQUIRED"
+        idem_key = str(hitl_request.get("idempotency_key") or state["job_id"])
+        deterministic_packet_id = make_hitl_packet_id(
+            thread_id=state["thread_id"],
+            idempotency_key=idem_key,
+        )
+
+        packet_id, created = await create_or_get_handoff_packet(
+            db_path=active_db_path,
+            clock=clock,
+            busy_timeout_ms=settings.sqlite_busy_timeout_ms,
+            thread_id=state["thread_id"],
+            job_id=state["job_id"],
+            customer_id=state["auth_context"].get("customer_id"),
+            packet_type="HITL_APPROVAL",
+            trigger_reason=primary_reason,
+            summary={
+                "role": state["auth_context"].get("role", "customer"),
+                "customer_message": state["user_message"],
+                "proposal": hitl_request,
+                "reasons": reasons,
+            },
+            packet_id=deterministic_packet_id,
+        )
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+
+        turn_spans = list(state["turn_spans"])
+        if created:
+            turn_spans.append(
+                {
+                    "name": "hitl.pause",
+                    "status": "PAUSED_HITL",
+                    "latency_ms": elapsed_ms,
+                    "attributes": {
+                        "handoff_packet_id": packet_id,
+                        "trigger_reason": primary_reason,
+                        "reasons": reasons,
+                        "order_id": hitl_request.get("order_id"),
+                        "item_id": hitl_request.get("item_id"),
+                        "amount_cents": hitl_request.get("amount_cents"),
+                    },
+                }
+            )
+
+        reply = format_hitl_pause_reply(hitl_request, packet_id)
+        return {
+            "paused_hitl": True,
+            "handoff_packet_id": packet_id,
+            "pending_hitl": None,
+            "final_reply": reply,
+            "messages": [ChatMessage(role="model", text=reply).model_dump()],
+            "turn_spans": turn_spans,
         }
 
     async def escalation_node(state: SupportAgentState) -> dict[str, Any]:
@@ -715,13 +1421,23 @@ def build_support_graph(
                 "last_rag_status": state.get("last_rag_status"),
             },
         }
-        reply = (
-            f"I have transferred your request to a human Store Manager (handoff ticket "
-            f"{packet_id}). Our team reviews escalations during business hours with a target "
-            "response time of 2 business hours [POL-SUP-02 — Immediate Human Handoff on Request]."
-        )
+        if reason in {"POST_ACTION_VERIFICATION_FAILED", "MUTATION_EXECUTION_ERROR"}:
+            reply = (
+                "I could not verify that your requested change completed in our store system, "
+                "so I have not confirmed it and have escalated this immediately to a Store "
+                f"Manager (handoff ticket {packet_id})."
+            )
+        else:
+            reply = (
+                f"I have transferred your request to a human Store Manager (handoff ticket "
+                f"{packet_id}). Our team reviews escalations during business hours with a target "
+                "response time of 2 business hours "
+                "[POL-SUP-02 — Immediate Human Handoff on Request]."
+            )
         return {
             "escalated": True,
+            "pending_confirmation": None,
+            "confirmation_required": False,
             "handoff_packet_id": packet_id,
             "escalation_reason": reason,
             "final_reply": reply,
@@ -731,20 +1447,30 @@ def build_support_graph(
 
     builder = StateGraph(SupportAgentState)
     builder.add_node("input_guard", input_guard_node)
+    builder.add_node("confirmation_handler", confirmation_handler_node)
+    builder.add_node("commit_action", commit_action_node)
+    builder.add_node("post_action_verifier", post_action_verifier_node)
     builder.add_node("triage_router", triage_router_node)
     builder.add_node("prompt_login", prompt_login_node)
     builder.add_node("out_of_scope", out_of_scope_node)
     builder.add_node("agent_reasoner", agent_reasoner_node)
     builder.add_node("tool_dispatcher", tool_dispatcher_node)
+    builder.add_node("policy_and_risk_gate", policy_and_risk_gate_node)
+    builder.add_node("hitl_pause", hitl_pause_node)
     builder.add_node("escalation_node", escalation_node)
 
     builder.add_edge(START, "input_guard")
     builder.add_conditional_edges("input_guard", route_after_input_guard)
+    builder.add_conditional_edges("confirmation_handler", route_after_confirmation)
+    builder.add_conditional_edges("commit_action", route_after_commit)
+    builder.add_conditional_edges("post_action_verifier", route_after_verifier)
     builder.add_conditional_edges("triage_router", route_after_triage)
     builder.add_edge("prompt_login", END)
     builder.add_edge("out_of_scope", END)
     builder.add_conditional_edges("agent_reasoner", route_after_agent)
     builder.add_edge("tool_dispatcher", "agent_reasoner")
+    builder.add_conditional_edges("policy_and_risk_gate", route_after_policy_gate)
+    builder.add_edge("hitl_pause", END)
     builder.add_edge("escalation_node", END)
 
     return builder.compile(checkpointer=checkpointer)
@@ -807,6 +1533,15 @@ async def execute_agent_turn(
         "auth_context": {"role": job.role, "customer_id": job.customer_id},
         "messages": [ChatMessage(role="user", text=agent_user_text).model_dump()],
         "user_message": user_message,
+        "pending_hitl": None,
+        "confirmation_action": None,
+        "confirmation_required": False,
+        "paused_hitl": False,
+        "commit_outcome": None,
+        "last_mutation_draft": None,
+        "last_mutation_result": None,
+        "post_action_verified": None,
+        "injection_suspected": False,
         "triage_intent": None,
         "final_reply": "",
         "escalated": False,
@@ -863,11 +1598,12 @@ async def execute_agent_turn(
         for s in final_state["turn_spans"]
     ]
 
+    trace_status = "PAUSED_HITL" if final_state.get("paused_hitl") else "OK"
     trace = TraceRecord(
         thread_id=job.thread_id,
         job_id=job.id,
         env=env,
-        status="OK",
+        status=trace_status,
         model_primary=model_primary,
         input_tokens=usage.get("input_tokens", 0),
         cached_input_tokens=usage.get("cached_input_tokens", 0),
@@ -883,10 +1619,16 @@ async def execute_agent_turn(
         "trace_id": trace.trace_id,
         "pii_redactions": str(redactions),
         "escalated": bool(final_state["escalated"]),
+        "paused_hitl": bool(final_state.get("paused_hitl")),
+        "confirmation_required": bool(final_state.get("confirmation_required")),
+        "confirmation_action": final_state.get("confirmation_action"),
+        "commit_outcome": final_state.get("commit_outcome"),
+        "post_action_verified": final_state.get("post_action_verified"),
         "handoff_packet_id": final_state.get("handoff_packet_id"),
         "triage_intent": final_state.get("triage_intent"),
         "last_rag_status": final_state.get("last_rag_status"),
         "pending_intent": final_state.get("pending_intent"),
+        "pending_confirmation": final_state.get("pending_confirmation"),
         "resumed_from_login": resume_pending_intent,
         "active_tools": list(final_state.get("active_tools") or []),
         "agent_calls_count": int(final_state["agent_calls_count"]),
