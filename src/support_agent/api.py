@@ -85,6 +85,15 @@ class ManagerDecisionResponse(BaseModel):
     resume_job_id: str
 
 
+def _safe_json_loads(raw: str | None) -> Any:
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+
+
 async def _enforce_thread_ownership(
     conn: Any,
     *,
@@ -179,16 +188,36 @@ def create_app(
             return None
         token = extract_bearer_token(authorization)
         if not token:
-            raise HTTPException(status_code=401, detail="Invalid Authorization header.")
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid Authorization header.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         session = verify_access_token(active_settings, token, now_ts=_clock_ts())
         if session is None:
-            raise HTTPException(status_code=401, detail="Invalid or expired session token.")
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or expired session token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return session
+
+    async def require_authenticated(
+        session: AuthSession | None = Depends(get_optional_session),
+    ) -> AuthSession:
+        """Require a valid Customer or Store Manager Bearer token (401 if absent)."""
+        if session is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Bearer authentication required.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         return session
 
     async def require_manager(
         session: AuthSession | None = Depends(get_optional_session),
     ) -> AuthSession:
-        """Vertical RBAC gate for all /api/manager/* routes (401 unauth, 403 non-manager)."""
+        """Vertical RBAC gate for all /api/manager/* and /api/traces routes."""
         if session is None:
             raise HTTPException(
                 status_code=401,
@@ -367,7 +396,7 @@ def create_app(
         req: ChatRequest,
         session: AuthSession | None = Depends(get_optional_session),
     ) -> ChatResponse:
-        """Enqueue a chat turn into SQLite and return immediately without blocking HTTP."""
+        """Enqueue a chat turn into SQLite; require Bearer auth for customer sessions."""
         thread_id = req.thread_id or f"th_{uuid4().hex[:10]}"
 
         if session is not None:
@@ -395,8 +424,14 @@ def create_app(
                     status_code=403,
                     detail="Manager role requires authenticated /api/manager/* endpoints.",
                 )
-            effective_role = req.role
-            customer_id = req.customer_id if req.role == "customer" else None
+            if req.role == "customer":
+                raise HTTPException(
+                    status_code=401,
+                    detail="Customer Bearer authentication required for customer chat turns.",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            effective_role = "guest"
+            customer_id = None
 
         async with open_connection(
             active_settings.store_db_path,
@@ -440,34 +475,10 @@ def create_app(
     @app.get("/api/threads/{thread_id}/latest-resume")
     async def get_latest_resume(
         thread_id: str,
-        role: UserRole = Query(default="guest"),
-        customer_id: str | None = Query(default=None),
-        session: AuthSession | None = Depends(get_optional_session),
+        session: AuthSession = Depends(require_authenticated),
     ) -> dict[str, Any]:
-        """Return latest RESUME_HITL job for a paused thread (enforcing 403 ownership)."""
-        if session is None:
-            if role == "manager":
-                raise HTTPException(
-                    status_code=401,
-                    detail="Manager authentication required.",
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            effective_role: UserRole = role
-            effective_customer_id = customer_id if role == "customer" else None
-        else:
-            effective_role = session.role
-            if (
-                session.role == "customer"
-                and customer_id is not None
-                and customer_id != session.actor_id
-            ):
-                raise HTTPException(
-                    status_code=403,
-                    detail="Authenticated session does not match requested customer_id.",
-                )
-            effective_customer_id = (
-                session.actor_id if session.role == "customer" else None
-            )
+        """Return latest RESUME_HITL job for a thread (Bearer required, 403 ownership)."""
+        effective_customer_id = session.actor_id if session.role == "customer" else None
 
         async with open_connection(
             active_settings.store_db_path,
@@ -476,7 +487,7 @@ def create_app(
             await _enforce_thread_ownership(
                 conn,
                 thread_id=thread_id,
-                role=effective_role,
+                role=session.role,
                 customer_id=effective_customer_id,
             )
             async with conn.execute(
@@ -727,6 +738,194 @@ def create_app(
             resume_job_id=resume_job_id,
         )
 
+    @app.get("/api/manager/audit-log")
+    async def list_audit_log(
+        thread_id: str | None = Query(default=None),
+        action: str | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+        _manager: AuthSession = Depends(require_manager),
+    ) -> list[dict[str, Any]]:
+        """Read-only view of the immutable governance audit_log ledger (Manager RBAC)."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if thread_id and thread_id.strip():
+            clauses.append("thread_id = ?")
+            params.append(thread_id.strip())
+        if action and action.strip():
+            clauses.append("action = ?")
+            params.append(action.strip().upper())
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            "SELECT id, thread_id, actor_type, actor_id, action, rule_applied, "
+            "before_state_json, after_state_json, created_at "
+            f"FROM audit_log {where_sql} "
+            "ORDER BY id DESC LIMIT ?"
+        )
+        params.append(limit)
+
+        async with open_connection(
+            active_settings.store_db_path,
+            active_settings.sqlite_busy_timeout_ms,
+        ) as conn:
+            async with conn.execute(sql, tuple(params)) as cur:
+                rows = await cur.fetchall()
+
+        return [
+            {
+                "id": int(r["id"]),
+                "thread_id": r["thread_id"],
+                "actor_type": r["actor_type"],
+                "actor_id": r["actor_id"],
+                "action": r["action"],
+                "rule_applied": r["rule_applied"],
+                "before_state": _safe_json_loads(r["before_state_json"]),
+                "after_state": _safe_json_loads(r["after_state_json"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    @app.get("/api/manager/telemetry/summary")
+    async def get_telemetry_summary(
+        env: Literal["runtime", "eval", "all"] = Query(default="all"),
+        _manager: AuthSession = Depends(require_manager),
+    ) -> dict[str, Any]:
+        """Aggregate token rollups, KV-cache hit ratios, shadow cost, and retries."""
+        where_trace = "" if env == "all" else "WHERE env = ?"
+        trace_params: tuple[Any, ...] = () if env == "all" else (env,)
+
+        async with open_connection(
+            active_settings.store_db_path,
+            active_settings.sqlite_busy_timeout_ms,
+        ) as conn:
+            async with conn.execute(
+                f"""
+                SELECT thread_id, status, model_primary,
+                       input_tokens, cached_input_tokens, thinking_tokens,
+                       output_tokens, shadow_cost_usd, latency_ms
+                FROM traces
+                {where_trace}
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                trace_params,
+            ) as cur:
+                trace_rows = await cur.fetchall()
+
+            span_sql = (
+                """
+                SELECT s.attributes_json
+                FROM spans s
+                JOIN traces t ON t.trace_id = s.trace_id
+                WHERE s.name LIKE 'llm.%'
+                """
+                if env == "all"
+                else """
+                SELECT s.attributes_json
+                FROM spans s
+                JOIN traces t ON t.trace_id = s.trace_id
+                WHERE s.name LIKE 'llm.%' AND t.env = ?
+                """
+            )
+            async with conn.execute(span_sql, trace_params) as span_cur:
+                llm_span_rows = await span_cur.fetchall()
+
+        trace_count = len(trace_rows)
+        status_counts: dict[str, int] = {}
+        by_model: dict[str, dict[str, Any]] = {}
+        seen_threads: set[str] = set()
+
+        total_input = 0
+        total_cached = 0
+        total_thinking = 0
+        total_output = 0
+        total_cost = 0.0
+        total_latency = 0
+        multi_turn_trace_count = 0
+        multi_turn_input = 0
+        multi_turn_cached = 0
+
+        for r in trace_rows:
+            status = str(r["status"])
+            status_counts[status] = status_counts.get(status, 0) + 1
+
+            in_tok = int(r["input_tokens"] or 0)
+            cached_tok = int(r["cached_input_tokens"] or 0)
+            think_tok = int(r["thinking_tokens"] or 0)
+            out_tok = int(r["output_tokens"] or 0)
+            cost = float(r["shadow_cost_usd"] or 0.0)
+            lat = int(r["latency_ms"] or 0)
+
+            total_input += in_tok
+            total_cached += cached_tok
+            total_thinking += think_tok
+            total_output += out_tok
+            total_cost += cost
+            total_latency += lat
+
+            tid = str(r["thread_id"])
+            if tid in seen_threads:
+                multi_turn_trace_count += 1
+                multi_turn_input += in_tok
+                multi_turn_cached += cached_tok
+            else:
+                seen_threads.add(tid)
+
+            model_key = str(r["model_primary"] or "unknown")
+            bucket = by_model.setdefault(
+                model_key,
+                {
+                    "traces": 0,
+                    "input_tokens": 0,
+                    "cached_input_tokens": 0,
+                    "thinking_tokens": 0,
+                    "output_tokens": 0,
+                    "shadow_cost_usd": 0.0,
+                },
+            )
+            bucket["traces"] += 1
+            bucket["input_tokens"] += in_tok
+            bucket["cached_input_tokens"] += cached_tok
+            bucket["thinking_tokens"] += think_tok
+            bucket["output_tokens"] += out_tok
+            bucket["shadow_cost_usd"] = round(bucket["shadow_cost_usd"] + cost, 6)
+
+        total_llm_retries = 0
+        fallback_calls = 0
+        for sr in llm_span_rows:
+            attrs = _safe_json_loads(sr["attributes_json"])
+            if isinstance(attrs, dict):
+                total_llm_retries += int(attrs.get("retry_count") or 0)
+                if attrs.get("fallback_used"):
+                    fallback_calls += 1
+
+        return {
+            "env": env,
+            "trace_count": trace_count,
+            "status_counts": status_counts,
+            "total_input_tokens": total_input,
+            "total_cached_input_tokens": total_cached,
+            "total_thinking_tokens": total_thinking,
+            "total_output_tokens": total_output,
+            "total_tokens": total_input + total_thinking + total_output,
+            "overall_cache_hit_ratio": (
+                round(total_cached / total_input, 4) if total_input > 0 else 0.0
+            ),
+            "multi_turn_trace_count": multi_turn_trace_count,
+            "multi_turn_cache_hit_ratio": (
+                round(multi_turn_cached / multi_turn_input, 4)
+                if multi_turn_input > 0
+                else 0.0
+            ),
+            "total_shadow_cost_usd": round(total_cost, 6),
+            "avg_latency_ms": (
+                round(total_latency / trace_count, 1) if trace_count > 0 else 0.0
+            ),
+            "total_llm_retries": total_llm_retries,
+            "fallback_calls": fallback_calls,
+            "by_model": by_model,
+        }
+
     @app.get("/api/jobs/{job_id}/stream")
     async def stream_job_events(job_id: str) -> StreamingResponse:
         """Stream job progress and final output to the browser via Server-Sent Events."""
@@ -761,31 +960,45 @@ def create_app(
         )
 
     @app.get("/api/traces")
-    async def list_traces() -> list[dict[str, Any]]:
-        """Expose recent redacted traces and their spans for the local Traces UI tab."""
+    async def list_traces(
+        env: Literal["runtime", "eval", "all"] = Query(default="all"),
+        limit: int = Query(default=20, ge=1, le=200),
+        _manager: AuthSession = Depends(require_manager),
+    ) -> list[dict[str, Any]]:
+        """Expose recent redacted traces and their spans for Manager telemetry inspection."""
+        where_sql = "" if env == "all" else "WHERE env = ?"
+        params: tuple[Any, ...] = (limit,) if env == "all" else (env, limit)
+
         async with open_connection(
             active_settings.store_db_path,
             active_settings.sqlite_busy_timeout_ms,
         ) as conn:
             async with conn.execute(
-                """
-                SELECT trace_id, thread_id, job_id, status, model_primary,
+                f"""
+                SELECT trace_id, thread_id, job_id, env, status, model_primary,
                        input_tokens, cached_input_tokens, thinking_tokens,
                        output_tokens, shadow_cost_usd, latency_ms, created_at
                 FROM traces
-                ORDER BY created_at DESC
-                LIMIT 20
-                """
+                {where_sql}
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                params,
             ) as cur:
                 traces = [dict(row) for row in await cur.fetchall()]
 
             for tr in traces:
+                in_tok = int(tr["input_tokens"] or 0)
+                cached_tok = int(tr["cached_input_tokens"] or 0)
+                tr["cache_hit_ratio"] = (
+                    round(cached_tok / in_tok, 4) if in_tok > 0 else 0.0
+                )
                 async with conn.execute(
                     """
                     SELECT name, status, latency_ms, attributes_json
                     FROM spans
                     WHERE trace_id = ?
-                    ORDER BY created_at ASC
+                    ORDER BY created_at ASC, rowid ASC
                     """,
                     (tr["trace_id"],),
                 ) as span_cur:

@@ -10,15 +10,13 @@
     body { margin: 0; background: var(--bg); color: var(--text); padding: 20px; }
     .container { max-width: 920px; margin: 0 auto; }
     header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
-    .tabs { display: flex; gap: 8px; align-items: center; }
     button, select, input { background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; font-size: 14px; }
     button { cursor: pointer; }
-    button.active, button.primary { background: var(--accent); color: #0f172a; font-weight: 600; border-color: var(--accent); }
+    button.primary { background: var(--accent); color: #0f172a; font-weight: 600; border-color: var(--accent); }
     a.portal-link { color: var(--accent); text-decoration: none; font-size: 13px; border: 1px solid var(--border); padding: 7px 10px; border-radius: 6px; }
     a.portal-link:hover { border-color: var(--accent); }
     .panel { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
-    .hidden { display: none; }
-    #chat-log { height: 420px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; margin-bottom: 12px; }
+    #chat-log { height: 440px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; margin-bottom: 12px; }
     .msg { padding: 10px 12px; border-radius: 8px; max-width: 82%; line-height: 1.4; white-space: pre-wrap; }
     .msg.user { align-self: flex-end; background: #0284c7; color: #fff; }
     .msg.agent { align-self: flex-start; background: #0f172a; border: 1px solid var(--border); }
@@ -28,8 +26,6 @@
     .badge.paused { background: var(--warn); color: #0f172a; font-weight: 600; }
     .composer { display: flex; gap: 8px; }
     .composer input { flex: 1; }
-    pre { background: #0f172a; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; }
-    .trace-card { border-bottom: 1px solid var(--border); padding: 10px 0; }
   </style>
 </head>
 <body>
@@ -45,11 +41,7 @@
           <option value="guest|">Guest (Unauthenticated)</option>
         </select>
         <button id="new-thread-btn" type="button">New Thread</button>
-        <div class="tabs">
-          <button id="tab-chat" class="active">Chat</button>
-          <button id="tab-traces">Local Traces</button>
-          <a class="portal-link" href="/manager" target="_blank" rel="noopener">Manager Portal ↗</a>
-        </div>
+        <a class="portal-link" href="/manager" target="_blank" rel="noopener">Manager Portal &amp; Telemetry ↗</a>
       </div>
     </header>
 
@@ -63,14 +55,6 @@
         <input id="chat-input" type="text" placeholder="Ask a store policy question or check your orders..." required />
         <button type="submit" class="primary">Send</button>
       </form>
-    </section>
-
-    <section id="view-traces" class="panel hidden">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-        <strong>Recent Redacted Traces (store.db)</strong>
-        <button id="refresh-traces">Refresh</button>
-      </div>
-      <div id="traces-list">Loading...</div>
     </section>
   </div>
 
@@ -148,7 +132,7 @@
     function startResumePolling(targetThreadId) {
       stopResumePolling();
       resumePollTimer = setInterval(async () => {
-        if (!targetThreadId || targetThreadId !== threadId) {
+        if (!targetThreadId || targetThreadId !== threadId || !accessToken) {
           stopResumePolling();
           return;
         }
@@ -242,26 +226,6 @@
       }
     }
 
-    async function loadTraces() {
-      const container = document.getElementById("traces-list");
-      const res = await fetch("/api/traces");
-      const traces = await res.json();
-      if (!traces.length) {
-        container.textContent = "No traces yet. Send a chat message first.";
-        return;
-      }
-      container.innerHTML = traces.map(t => `
-        <div class="trace-card">
-          <div>
-            <strong>${t.trace_id}</strong> · model=${t.model_primary || "n/a"} ·
-            thread=${t.thread_id} · status=${t.status} · ${t.latency_ms}ms ·
-            tokens(in=${t.input_tokens}, cached=${t.cached_input_tokens ?? 0}, out=${t.output_tokens})
-          </div>
-          <pre>${JSON.stringify(t.spans, null, 2)}</pre>
-        </div>
-      `).join("");
-    }
-
     sessionSelect.addEventListener("change", async () => {
       const [nextRole, rawCustomerId] = sessionSelect.value.split("|");
       const nextCustomerId = rawCustomerId || null;
@@ -341,7 +305,11 @@
       });
       if (!res.ok) {
         const err = await res.json();
-        addMsg("agent", `Notice: ${err.detail || res.statusText}`);
+        if (res.status === 401) {
+          addMsg("system", "Session token expired or missing. Please re-select your account.");
+        } else {
+          addMsg("agent", `Notice: ${err.detail || res.statusText}`);
+        }
         setBadge(res.status === 409 ? "PAUSED_HITL" : "FAILED", res.status === 409);
         return;
       }
@@ -352,21 +320,6 @@
       setBadge(data.status, false);
       subscribeToJob(data.job_id);
     });
-
-    document.getElementById("tab-chat").onclick = () => {
-      document.getElementById("view-chat").classList.remove("hidden");
-      document.getElementById("view-traces").classList.add("hidden");
-      document.getElementById("tab-chat").classList.add("active");
-      document.getElementById("tab-traces").classList.remove("active");
-    };
-    document.getElementById("tab-traces").onclick = () => {
-      document.getElementById("view-chat").classList.add("hidden");
-      document.getElementById("view-traces").classList.remove("hidden");
-      document.getElementById("tab-traces").classList.add("active");
-      document.getElementById("tab-chat").classList.remove("active");
-      loadTraces();
-    };
-    document.getElementById("refresh-traces").onclick = loadTraces;
 
     loadCustomers();
   </script>

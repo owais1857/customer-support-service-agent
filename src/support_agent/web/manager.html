@@ -8,38 +8,51 @@
     :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; --danger: #ef4444; --warn: #f59e0b; }
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
     body { margin: 0; background: var(--bg); color: var(--text); padding: 20px; }
-    .container { max-width: 960px; margin: 0 auto; }
+    .container { max-width: 1040px; margin: 0 auto; }
     header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
     button, select, input { background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; font-size: 14px; }
     button { cursor: pointer; }
-    button.primary { background: var(--accent); color: #0f172a; font-weight: 600; border-color: var(--accent); }
+    button.primary, button.tab.active { background: var(--accent); color: #0f172a; font-weight: 600; border-color: var(--accent); }
     button.approve { background: var(--ok); color: #052e16; font-weight: 600; border-color: var(--ok); }
     button.reject { background: var(--danger); color: #fff; font-weight: 600; border-color: var(--danger); }
     a.portal-link { color: var(--accent); text-decoration: none; font-size: 13px; border: 1px solid var(--border); padding: 7px 10px; border-radius: 6px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
     .panel { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 14px; }
+    .hidden { display: none; }
     .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
     .card { background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-bottom: 12px; }
     .card-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
     .badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #334155; color: var(--text); }
-    .badge.PENDING { background: var(--warn); color: #0f172a; }
-    .badge.APPROVED { background: var(--ok); color: #052e16; }
-    .badge.REJECTED { background: var(--danger); color: #fff; }
-    .badge.ESCALATION { background: #6366f1; color: #fff; }
+    .badge.PENDING, .badge.PAUSED_HITL { background: var(--warn); color: #0f172a; }
+    .badge.APPROVED, .badge.OK { background: var(--ok); color: #052e16; }
+    .badge.REJECTED, .badge.ERROR, .badge.FAILED { background: var(--danger); color: #fff; }
+    .badge.ESCALATION, .badge.eval { background: #6366f1; color: #fff; }
+    .badge.runtime { background: #0284c7; color: #fff; }
     .meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 6px 14px; font-size: 13px; color: var(--muted); margin: 8px 0; }
     .meta-grid strong { color: var(--text); }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 14px; }
+    .kpi { background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+    .kpi .label { font-size: 12px; color: var(--muted); }
+    .kpi .value { font-size: 20px; font-weight: 700; margin-top: 4px; }
+    .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 3px; }
     .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
     .actions input[type="text"] { flex: 1; min-width: 220px; }
     .actions input[type="number"] { width: 165px; }
     .banner { font-size: 13px; color: var(--muted); margin: 0; }
     .feedback { font-size: 13px; color: var(--accent); margin-bottom: 10px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 14px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    pre { background: #020617; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; margin: 6px 0 0 0; }
+    details summary { cursor: pointer; font-size: 12px; color: var(--accent); }
   </style>
 </head>
 <body>
   <div class="container">
     <header>
       <div>
-        <h2 style="margin:0;">Store Manager Review Portal</h2>
-        <small style="color:var(--muted);">Tab-Scoped Bearer RBAC · LangGraph HITL Interrupt Approvals & Escalations</small>
+        <h2 style="margin:0;">Store Manager Review &amp; Telemetry Portal</h2>
+        <small style="color:var(--muted);">Tab-Scoped Bearer RBAC · HITL Approvals · Token &amp; Cache Telemetry · Immutable Audit Ledger</small>
       </div>
       <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
         <select id="manager-select"></select>
@@ -49,9 +62,19 @@
       </div>
     </header>
 
-    <section class="panel">
+    <div class="panel" style="padding:10px 16px; margin-bottom:14px;">
+      <div id="auth-status" class="banner">Not signed in.</div>
+    </div>
+
+    <div class="tabs">
+      <button id="tab-handoffs" class="tab active" type="button">Handoffs &amp; HITL</button>
+      <button id="tab-telemetry" class="tab" type="button">Telemetry &amp; Traces</button>
+      <button id="tab-audit" class="tab" type="button">Audit Ledger</button>
+    </div>
+
+    <section id="view-handoffs" class="panel">
       <div class="toolbar">
-        <div id="auth-status" class="banner">Not signed in.</div>
+        <strong>HITL Approval &amp; Escalation Queue</strong>
         <div style="display:flex; gap:8px; align-items:center;">
           <label for="status-filter" style="font-size:13px; color:var(--muted);">Filter:</label>
           <select id="status-filter">
@@ -60,11 +83,42 @@
             <option value="APPROVED">Approved</option>
             <option value="REJECTED">Rejected</option>
           </select>
-          <button id="refresh-btn" type="button">Refresh</button>
+          <button id="refresh-handoffs-btn" type="button">Refresh</button>
         </div>
       </div>
       <div id="feedback" class="feedback"></div>
       <div id="handoffs-list">Sign in as a Store Manager to view pending HITL approvals.</div>
+    </section>
+
+    <section id="view-telemetry" class="panel hidden">
+      <div class="toolbar">
+        <strong>Token Rollups, KV-Cache Hygiene &amp; Shadow Cost</strong>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <label for="env-filter" style="font-size:13px; color:var(--muted);">Env:</label>
+          <select id="env-filter">
+            <option value="all">All (runtime + eval)</option>
+            <option value="runtime">Runtime Only</option>
+            <option value="eval">Eval Only</option>
+          </select>
+          <button id="refresh-telemetry-btn" type="button">Refresh</button>
+        </div>
+      </div>
+      <div id="telemetry-kpis" class="kpi-grid"></div>
+      <div id="telemetry-models"></div>
+      <strong style="display:block; margin-bottom:8px;">Recent Redacted Traces</strong>
+      <div id="traces-list">Sign in as a Store Manager to inspect redacted traces.</div>
+    </section>
+
+    <section id="view-audit" class="panel hidden">
+      <div class="toolbar">
+        <strong>Immutable Governance Audit Ledger (audit_log)</strong>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <input id="audit-thread-filter" type="text" placeholder="Filter by thread_id..." style="width:180px;" />
+          <input id="audit-action-filter" type="text" placeholder="Filter by action..." style="width:160px;" />
+          <button id="refresh-audit-btn" type="button">Refresh</button>
+        </div>
+      </div>
+      <div id="audit-list">Sign in as a Store Manager to view the audit ledger.</div>
     </section>
   </div>
 
@@ -74,11 +128,19 @@
     let managerToken = null;
     let managerActorId = null;
     let managerName = null;
+    let activeTab = "handoffs";
 
     const managerSelect = document.getElementById("manager-select");
     const authStatus = document.getElementById("auth-status");
     const statusFilter = document.getElementById("status-filter");
+    const envFilter = document.getElementById("env-filter");
     const handoffsList = document.getElementById("handoffs-list");
+    const telemetryKpis = document.getElementById("telemetry-kpis");
+    const telemetryModels = document.getElementById("telemetry-models");
+    const tracesList = document.getElementById("traces-list");
+    const auditList = document.getElementById("audit-list");
+    const auditThreadFilter = document.getElementById("audit-thread-filter");
+    const auditActionFilter = document.getElementById("audit-action-filter");
     const feedbackEl = document.getElementById("feedback");
 
     function saveManagerSession() {
@@ -100,7 +162,7 @@
       if (managerToken) {
         authStatus.textContent = `Signed in as ${managerName} (${managerActorId}) · Bearer RBAC active`;
       } else {
-        authStatus.textContent = "Not signed in. Manager Bearer token required for /api/manager/*.";
+        authStatus.textContent = "Not signed in. Manager Bearer token required for /api/manager/* and /api/traces.";
       }
     }
 
@@ -110,6 +172,33 @@
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
+    }
+
+    function pct(ratio) {
+      return `${(Number(ratio || 0) * 100).toFixed(1)}%`;
+    }
+
+    function usd(val) {
+      return `$${Number(val || 0).toFixed(6)}`;
+    }
+
+    function authHeaders(extra = {}) {
+      return { ...extra, Authorization: `Bearer ${managerToken}` };
+    }
+
+    function switchTab(tabName) {
+      activeTab = tabName;
+      for (const name of ["handoffs", "telemetry", "audit"]) {
+        document.getElementById(`view-${name}`).classList.toggle("hidden", name !== tabName);
+        document.getElementById(`tab-${name}`).classList.toggle("active", name === tabName);
+      }
+      refreshActiveTab();
+    }
+
+    async function refreshActiveTab() {
+      if (activeTab === "handoffs") await loadHandoffs();
+      else if (activeTab === "telemetry") await loadTelemetry();
+      else if (activeTab === "audit") await loadAuditLog();
     }
 
     async function loadManagers() {
@@ -133,7 +222,7 @@
             managerName = saved.display_name || saved.actor_id;
             managerSelect.value = managerActorId;
             updateAuthBanner();
-            await loadHandoffs();
+            await refreshActiveTab();
             return;
           }
         } catch (_e) {
@@ -163,7 +252,7 @@
       managerName = data.display_name;
       saveManagerSession();
       updateAuthBanner();
-      await loadHandoffs();
+      await refreshActiveTab();
     }
 
     function signOutManager() {
@@ -174,6 +263,10 @@
       updateAuthBanner();
       feedbackEl.textContent = "";
       handoffsList.textContent = "Sign in as a Store Manager to view pending HITL approvals.";
+      telemetryKpis.innerHTML = "";
+      telemetryModels.innerHTML = "";
+      tracesList.textContent = "Sign in as a Store Manager to inspect redacted traces.";
+      auditList.textContent = "Sign in as a Store Manager to view the audit ledger.";
     }
 
     async function loadHandoffs() {
@@ -184,7 +277,7 @@
       const filterVal = statusFilter.value;
       const res = await fetch(
         `/api/manager/handoffs?status=${encodeURIComponent(filterVal)}`,
-        { headers: { Authorization: `Bearer ${managerToken}` } }
+        { headers: authHeaders() }
       );
       if (!res.ok) {
         const err = await res.json();
@@ -249,6 +342,164 @@
       }).join("");
     }
 
+    async function loadTelemetry() {
+      if (!managerToken) {
+        telemetryKpis.innerHTML = "";
+        telemetryModels.innerHTML = "";
+        tracesList.textContent = "Sign in as a Store Manager to inspect redacted traces.";
+        return;
+      }
+      const env = envFilter.value;
+      const [sumRes, trRes] = await Promise.all([
+        fetch(`/api/manager/telemetry/summary?env=${encodeURIComponent(env)}`, { headers: authHeaders() }),
+        fetch(`/api/traces?env=${encodeURIComponent(env)}&limit=30`, { headers: authHeaders() }),
+      ]);
+      if (!sumRes.ok || !trRes.ok) {
+        tracesList.textContent = `Failed to load telemetry (${sumRes.status}/${trRes.status}).`;
+        return;
+      }
+      const summary = await sumRes.json();
+      const traces = await trRes.json();
+
+      telemetryKpis.innerHTML = `
+        <div class="kpi">
+          <div class="label">Traces (${escapeHtml(summary.env)})</div>
+          <div class="value">${summary.trace_count}</div>
+          <div class="sub">Avg latency: ${summary.avg_latency_ms} ms</div>
+        </div>
+        <div class="kpi">
+          <div class="label">Total Tokens</div>
+          <div class="value">${Number(summary.total_tokens).toLocaleString()}</div>
+          <div class="sub">in=${summary.total_input_tokens} · think=${summary.total_thinking_tokens} · out=${summary.total_output_tokens}</div>
+        </div>
+        <div class="kpi">
+          <div class="label">KV-Cache Hit Ratio</div>
+          <div class="value">${pct(summary.overall_cache_hit_ratio)}</div>
+          <div class="sub">Multi-turn (${summary.multi_turn_trace_count}): ${pct(summary.multi_turn_cache_hit_ratio)}</div>
+        </div>
+        <div class="kpi">
+          <div class="label">Shadow Cost (USD)</div>
+          <div class="value">${usd(summary.total_shadow_cost_usd)}</div>
+          <div class="sub">Retries: ${summary.total_llm_retries} · Fallbacks: ${summary.fallback_calls}</div>
+        </div>
+      `;
+
+      const modelEntries = Object.entries(summary.by_model || {});
+      if (modelEntries.length) {
+        telemetryModels.innerHTML = `
+          <table>
+            <thead>
+              <tr>
+                <th>Primary Model</th>
+                <th>Traces</th>
+                <th>Input (Cached)</th>
+                <th>Thinking</th>
+                <th>Output</th>
+                <th>Shadow Cost</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${modelEntries.map(([m, b]) => `
+                <tr>
+                  <td><code>${escapeHtml(m)}</code></td>
+                  <td>${b.traces}</td>
+                  <td>${b.input_tokens} (${b.cached_input_tokens})</td>
+                  <td>${b.thinking_tokens}</td>
+                  <td>${b.output_tokens}</td>
+                  <td>${usd(b.shadow_cost_usd)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        `;
+      } else {
+        telemetryModels.innerHTML = "";
+      }
+
+      if (!traces.length) {
+        tracesList.textContent = "No traces recorded for this filter yet.";
+        return;
+      }
+
+      tracesList.innerHTML = traces.map((t) => `
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <strong>${escapeHtml(t.trace_id)}</strong>
+              <span class="badge ${escapeHtml(t.env)}">${escapeHtml(t.env)}</span>
+              <span class="badge ${escapeHtml(t.status)}">${escapeHtml(t.status)}</span>
+              <code style="margin-left:6px;">${escapeHtml(t.model_primary || "n/a")}</code>
+            </div>
+            <small style="color:var(--muted);">${escapeHtml(t.created_at)}</small>
+          </div>
+          <div class="meta-grid">
+            <div>Thread: <code>${escapeHtml(t.thread_id)}</code></div>
+            <div>Latency: <strong>${t.latency_ms} ms</strong></div>
+            <div>Tokens: <strong>in=${t.input_tokens} · cached=${t.cached_input_tokens} (${pct(t.cache_hit_ratio)}) · think=${t.thinking_tokens} · out=${t.output_tokens}</strong></div>
+            <div>Shadow Cost: <strong>${usd(t.shadow_cost_usd)}</strong></div>
+          </div>
+          <details>
+            <summary>Spans (${(t.spans || []).length})</summary>
+            <pre>${escapeHtml(JSON.stringify(t.spans || [], null, 2))}</pre>
+          </details>
+        </div>
+      `).join("");
+    }
+
+    async function loadAuditLog() {
+      if (!managerToken) {
+        auditList.textContent = "Sign in as a Store Manager to view the audit ledger.";
+        return;
+      }
+      const params = new URLSearchParams({ limit: "100" });
+      if (auditThreadFilter.value.trim()) params.set("thread_id", auditThreadFilter.value.trim());
+      if (auditActionFilter.value.trim()) params.set("action", auditActionFilter.value.trim());
+
+      const res = await fetch(`/api/manager/audit-log?${params.toString()}`, { headers: authHeaders() });
+      if (!res.ok) {
+        const err = await res.json();
+        auditList.textContent = `Access error (${res.status}): ${err.detail || res.statusText}`;
+        return;
+      }
+      const rows = await res.json();
+      if (!rows.length) {
+        auditList.textContent = "No audit log entries match this filter.";
+        return;
+      }
+
+      auditList.innerHTML = `
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Timestamp</th>
+              <th>Thread</th>
+              <th>Actor</th>
+              <th>Action / Rule</th>
+              <th>State Details</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map((r) => `
+              <tr>
+                <td>#${r.id}</td>
+                <td><small>${escapeHtml(r.created_at)}</small></td>
+                <td><code>${escapeHtml(r.thread_id)}</code></td>
+                <td>${escapeHtml(r.actor_type)}:<code>${escapeHtml(r.actor_id)}</code></td>
+                <td><strong>${escapeHtml(r.action)}</strong><br/><small style="color:var(--muted);">${escapeHtml(r.rule_applied)}</small></td>
+                <td>
+                  <details>
+                    <summary>Inspect before / after</summary>
+                    <pre>${escapeHtml(JSON.stringify({ before: r.before_state, after: r.after_state }, null, 2))}</pre>
+                  </details>
+                </td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      `;
+    }
+
     async function decide(packetId, decision, requirePartialAmount) {
       if (!managerToken) return;
       const noteInput = document.getElementById(`note-${packetId}`);
@@ -270,10 +521,7 @@
         `/api/manager/handoffs/${encodeURIComponent(packetId)}/decision`,
         {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${managerToken}`,
-          },
+          headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({
             decision,
             manager_note: managerNote || null,
@@ -293,8 +541,14 @@
     window.decide = decide;
     document.getElementById("manager-login-btn").onclick = signInManager;
     document.getElementById("manager-logout-btn").onclick = signOutManager;
-    document.getElementById("refresh-btn").onclick = loadHandoffs;
+    document.getElementById("tab-handoffs").onclick = () => switchTab("handoffs");
+    document.getElementById("tab-telemetry").onclick = () => switchTab("telemetry");
+    document.getElementById("tab-audit").onclick = () => switchTab("audit");
+    document.getElementById("refresh-handoffs-btn").onclick = loadHandoffs;
+    document.getElementById("refresh-telemetry-btn").onclick = loadTelemetry;
+    document.getElementById("refresh-audit-btn").onclick = loadAuditLog;
     statusFilter.onchange = loadHandoffs;
+    envFilter.onchange = loadTelemetry;
 
     loadManagers();
   </script>

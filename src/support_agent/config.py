@@ -1,7 +1,29 @@
 from pathlib import Path
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Published / reference pricing (USD per 1M tokens) for free-tier shadow cost tracking
+DEFAULT_MODEL_PRICING_PER_1M: dict[str, dict[str, float]] = {
+    "gemini-3.5-flash-lite": {
+        "input": 0.10,
+        "cached_input": 0.01,
+        "thinking": 0.40,
+        "output": 0.40,
+    },
+    "gemini-3.8-flash": {
+        "input": 0.15,
+        "cached_input": 0.015,
+        "thinking": 0.60,
+        "output": 0.60,
+    },
+    "gemini-4-hydrogen": {
+        "input": 0.30,
+        "cached_input": 0.03,
+        "thinking": 2.50,
+        "output": 2.50,
+    },
+}
 
 
 class Settings(BaseSettings):
@@ -24,7 +46,7 @@ class Settings(BaseSettings):
     worker_poll_interval_ms: int = 200
     job_lease_seconds: int = 180
 
-    # Simulated RBAC token signing (Step 4C SSOT; override via AUTH_TOKEN_SECRET)
+    # Simulated RBAC token signing (SSOT; override via AUTH_TOKEN_SECRET)
     auth_token_secret: SecretStr = SecretStr("voltcraft-local-dev-auth-secret-change-me")
     auth_token_ttl_seconds: int = 86400
 
@@ -51,6 +73,13 @@ class Settings(BaseSettings):
     llm_max_retries: int = 3
     llm_base_backoff_seconds: float = 1.0
     llm_backoff_jitter_ratio: float = 0.25
+
+    # Reference token pricing table (USD per 1M tokens) for LocalTracer shadow costs
+    model_pricing_per_1m: dict[str, dict[str, float]] = Field(
+        default_factory=lambda: {
+            model: dict(rates) for model, rates in DEFAULT_MODEL_PRICING_PER_1M.items()
+        }
+    )
 
     # Agent loop budgets, deferred tool loading & checkpoint hardening
     tool_search_top_k: int = 3

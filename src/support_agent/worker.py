@@ -51,12 +51,7 @@ async def run_worker_forever(
         clock=active_clock,
         busy_timeout_ms=settings.sqlite_busy_timeout_ms,
     )
-    tracer = LocalTracer(
-        db_path=settings.store_db_path,
-        jsonl_path=settings.runtime_log_path,
-        clock=active_clock,
-        busy_timeout_ms=settings.sqlite_busy_timeout_ms,
-    )
+    tracer = LocalTracer.from_settings(settings, clock=active_clock)
     gateway = GeminiGateway.from_settings(settings)
     poll_seconds = settings.worker_poll_interval_ms / 1000.0
 

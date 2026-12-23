@@ -153,18 +153,13 @@ async def _make_env(tmp_path: Path) -> tuple[Settings, FakeClock]:
 async def test_e06_guest_to_logged_in_continuity_api_and_worker(tmp_path: Path) -> None:
     """E06: Guest asks to cancel charger -> signs in -> worker resumes seamlessly on thread."""
     settings, clock = await _make_env(tmp_path)
-    app = create_app(settings)
+    app = create_app(settings, clock=clock)
     queue = JobQueueRepository(
         db_path=settings.store_db_path,
         clock=clock,
         busy_timeout_ms=settings.sqlite_busy_timeout_ms,
     )
-    tracer = LocalTracer(
-        db_path=settings.store_db_path,
-        jsonl_path=settings.runtime_log_path,
-        clock=clock,
-        busy_timeout_ms=settings.sqlite_busy_timeout_ms,
-    )
+    tracer = LocalTracer.from_settings(settings, clock=clock)
     gateway = _ScriptedGateway(
         triage_decisions=[
             TriageDecision(
@@ -325,9 +320,9 @@ async def test_e06_guest_to_logged_in_continuity_api_and_worker(tmp_path: Path) 
 async def test_login_without_pending_intent_and_cross_account_thread_block(
     tmp_path: Path,
 ) -> None:
-    """Verify clean login with no pending intent, 404 unknown customer, and 403 thread hijack."""
-    settings, _ = await _make_env(tmp_path)
-    app = create_app(settings)
+    """Verify clean login, 401 unauthenticated customer chat, and 403 thread hijack."""
+    settings, clock = await _make_env(tmp_path)
+    app = create_app(settings, clock=clock)
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
@@ -343,8 +338,25 @@ async def test_login_without_pending_intent_and_cross_account_thread_block(
         fresh_data = fresh.json()
         assert fresh_data["resumed"] is False
         assert fresh_data["job_id"] is None
+        alice_headers = {"Authorization": f"Bearer {fresh_data['access_token']}"}
 
-        # Alice sends a chat message binding thread_id to cust_alice
+        bob_login = await http.post("/api/auth/login", json={"customer_id": "cust_bob"})
+        assert bob_login.status_code == 200
+        bob_headers = {"Authorization": f"Bearer {bob_login.json()['access_token']}"}
+
+        # Unauthenticated customer impersonation is blocked with 401
+        unauth_chat = await http.post(
+            "/api/chat",
+            json={
+                "message": "List my orders.",
+                "thread_id": fresh_data["thread_id"],
+                "role": "customer",
+                "customer_id": "cust_alice",
+            },
+        )
+        assert unauth_chat.status_code == 401
+
+        # Authenticated Alice sends a chat message binding thread_id to cust_alice
         chat = await http.post(
             "/api/chat",
             json={
@@ -353,6 +365,7 @@ async def test_login_without_pending_intent_and_cross_account_thread_block(
                 "role": "customer",
                 "customer_id": "cust_alice",
             },
+            headers=alice_headers,
         )
         assert chat.status_code == 200
         bound_thread = chat.json()["thread_id"]
@@ -372,6 +385,7 @@ async def test_login_without_pending_intent_and_cross_account_thread_block(
                 "role": "customer",
                 "customer_id": "cust_bob",
             },
+            headers=bob_headers,
         )
         assert hijack_chat.status_code == 403
 
@@ -399,12 +413,7 @@ async def test_e06_headless_resume_flag_reads_checkpoint_without_message(
         clock=clock,
         busy_timeout_ms=settings.sqlite_busy_timeout_ms,
     )
-    tracer = LocalTracer(
-        db_path=settings.store_db_path,
-        jsonl_path=settings.runtime_log_path,
-        clock=clock,
-        busy_timeout_ms=settings.sqlite_busy_timeout_ms,
-    )
+    tracer = LocalTracer.from_settings(settings, clock=clock)
     gateway = _ScriptedGateway(
         triage_decisions=[
             TriageDecision(
