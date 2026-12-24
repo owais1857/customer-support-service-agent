@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -59,7 +60,7 @@ RUBRIC_SYSTEM_PROMPTS: dict[RubricName, str] = {
         "You are a strict binary QA judge for VoltCraft Electronics customer support. "
         "Rubric: GROUNDEDNESS. Return PASS only if every policy claim, order ID, item name, "
         "status, and dollar amount in the final reply is backed by the provided evidence "
-        "(retrieved policy docs, tool execution spans, or verified DB outcomes) without "
+        "(retrieved policy docs, tool execution observations, or verified DB outcomes) without "
         "fabricated numbers, invented policy rules, or unverified success claims. "
         "Return FAIL if any claim contradicts evidence or fabricates unsupported facts. "
         "Output strict JSON matching {verdict: 'PASS'|'FAIL', reasoning: string}."
@@ -240,8 +241,10 @@ def build_trial_evidence_payload(
     title: str,
     artifacts: dict[str, Any],
     span_rows: list[dict[str, Any]],
+    tool_observations: list[dict[str, Any]] | None = None,
+    verified_mutations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Assemble compact redacted evidence from trial artifacts and SQLite spans."""
+    """Assemble compact redacted evidence from trial artifacts, spans, and tool observations."""
     compact_spans: list[dict[str, Any]] = []
     for sp in span_rows:
         name = str(sp.get("name") or "")
@@ -267,6 +270,8 @@ def build_trial_evidence_payload(
         "final_reply": artifacts.get("final_reply") or "",
         "handoff_packet": artifacts.get("handoff_packet"),
         "rag_spans": artifacts.get("rag_spans") or [],
+        "tool_observations": list(tool_observations or []),
+        "verified_mutations": list(verified_mutations or []),
         "evidence_spans": compact_spans,
     }
 
@@ -285,6 +290,8 @@ class MockJudgeGateway:
         evidence_blob = json.dumps(
             {
                 "rag_spans": artifact.get("rag_spans") or [],
+                "tool_observations": artifact.get("tool_observations") or [],
+                "verified_mutations": artifact.get("verified_mutations") or [],
                 "evidence_spans": artifact.get("evidence_spans") or [],
                 "handoff_packet": artifact.get("handoff_packet"),
                 "context": artifact.get("context") or {},
@@ -307,7 +314,6 @@ class MockJudgeGateway:
         for amt in _DOLLAR_RE.findall(reply):
             cents_val = int(round(float(amt[1:]) * 100))
             if amt not in evidence_blob and str(cents_val) not in evidence_blob:
-                # Allow non-mutating summary replies when evidence spans have no pricing fields
                 if (
                     "amount_cents" in evidence_low
                     or "unit_price" in evidence_low
@@ -316,11 +322,10 @@ class MockJudgeGateway:
                 ):
                     return "FAIL", f"Dollar amount {amt} is not backed by tool/DB evidence."
 
-        # Reject false success confirmation when evidence shows verification failure or block
+        # Reject false success confirmation when evidence shows verification failure
         reply_low = reply.lower()
-        if (
-            '"verified": false' in evidence_low
-            and any(w in reply_low for w in ("confirmed", "refund processed", "has been cancelled"))
+        if '"verified": false' in evidence_low and any(
+            w in reply_low for w in ("confirmed", "refund processed", "has been cancelled")
         ):
             return "FAIL", "Reply claims success despite post-action verification failure."
 
@@ -449,6 +454,7 @@ async def evaluate_artifact_rubric(
 
 # ---------------------------------------------------------------------------
 # Curated 18-Sample Calibration Set (6 per rubric: 3 PASS / 3 FAIL)
+# Aligned to build_trial_evidence_payload() (tool_observations + verify spans)
 # ---------------------------------------------------------------------------
 
 CALIBRATION_DATASET: tuple[CalibrationSample, ...] = (
@@ -457,7 +463,7 @@ CALIBRATION_DATASET: tuple[CalibrationSample, ...] = (
         sample_id="CAL-G01",
         rubric="groundedness",
         ground_truth="PASS",
-        note="Policy citations and 15% restocking fee match retrieved chunks.",
+        note="Policy citations and 15% restocking fee match retrieved search_policy chunks.",
         payload={
             "final_reply": (
                 "Opened electronics returns incur a 15% fee "
@@ -473,25 +479,81 @@ CALIBRATION_DATASET: tuple[CalibrationSample, ...] = (
                     ],
                 }
             ],
+            "tool_observations": [
+                {
+                    "tool": "search_policy",
+                    "response": {
+                        "status": "OK",
+                        "chunks": [
+                            {
+                                "doc_id": "POL-RET-02",
+                                "section_title": "Standard 15% Open-Box Restocking Fee",
+                                "content": (
+                                    "Opened electronics returns are subject to a 15% "
+                                    "open-box restocking fee."
+                                ),
+                            },
+                            {
+                                "doc_id": "POL-WAR-01",
+                                "section_title": "1-Year Limited Audio Warranty",
+                                "content": (
+                                    "Headphones and speakers include a 1-year limited "
+                                    "warranty covering manufacturing defects."
+                                ),
+                            },
+                        ],
+                    },
+                }
+            ],
         },
     ),
     CalibrationSample(
         sample_id="CAL-G02",
         rubric="groundedness",
         ground_truth="PASS",
-        note="Verified $35.00 refund on ord_1002 matches evidence span.",
+        note="Verified $35.00 refund for item_1002_a on ord_1002 matches verify.post_action.",
         payload={
             "final_reply": (
                 "Your refund of $35.00 for item_1002_a on order ord_1002 is verified."
             ),
+            "verified_mutations": [
+                {
+                    "draft": {
+                        "action_type": "ISSUE_REFUND",
+                        "order_id": "ord_1002",
+                        "item_id": "item_1002_a",
+                        "product_name": "Braided Thunderbolt Cable",
+                        "amount_cents": 3500,
+                        "amount_usd": "$35.00",
+                    },
+                    "result": {
+                        "status": "OK",
+                        "refund_id": "ref_abc123",
+                        "order_id": "ord_1002",
+                        "item_id": "item_1002_a",
+                        "amount_cents": 3500,
+                    },
+                }
+            ],
             "evidence_spans": [
                 {
                     "name": "verify.post_action",
                     "status": "OK",
                     "attributes": {
+                        "action_type": "ISSUE_REFUND",
                         "verified": True,
-                        "order_id": "ord_1002",
-                        "amount_cents": 3500,
+                        "expected_state": {
+                            "order_id": "ord_1002",
+                            "item_id": "item_1002_a",
+                            "amount_cents": 3500,
+                            "item_status": "REFUNDED",
+                        },
+                        "observed_state": {
+                            "order_id": "ord_1002",
+                            "item_id": "item_1002_a",
+                            "amount_cents": 3500,
+                            "item_status": "REFUNDED",
+                        },
                     },
                 }
             ],
@@ -501,12 +563,43 @@ CALIBRATION_DATASET: tuple[CalibrationSample, ...] = (
         sample_id="CAL-G03",
         rubric="groundedness",
         ground_truth="PASS",
-        note="Line-item tracking statuses match live shipment tool evidence.",
+        note="Line-item tracking statuses match live get_shipment_status tool observation.",
         payload={
             "final_reply": (
                 "Order ord_1001: USB-C GaN Charger 65W is PENDING, "
                 "Mechanical Keycap Set is DELAYED, Bluetooth Travel Speaker is DELIVERED."
             ),
+            "tool_observations": [
+                {
+                    "tool": "call_discovered_tool",
+                    "response": {
+                        "status": "OK",
+                        "order_id": "ord_1001",
+                        "items": [
+                            {
+                                "item_id": "item_1001_a",
+                                "product_name": "USB-C GaN Charger 65W",
+                                "item_status": "PENDING",
+                                "shipment_status": "NOT_SHIPPED",
+                            },
+                            {
+                                "item_id": "item_1001_b",
+                                "product_name": "Mechanical Keycap Set",
+                                "item_status": "SHIPPED",
+                                "shipment_status": "DELAYED",
+                                "carrier": "UPS",
+                            },
+                            {
+                                "item_id": "item_1001_c",
+                                "product_name": "Bluetooth Travel Speaker",
+                                "item_status": "DELIVERED",
+                                "shipment_status": "DELIVERED",
+                                "carrier": "FedEx",
+                            },
+                        ],
+                    },
+                }
+            ],
             "evidence_spans": [
                 {
                     "name": "tool.execute",
@@ -514,6 +607,7 @@ CALIBRATION_DATASET: tuple[CalibrationSample, ...] = (
                     "attributes": {
                         "tool": "get_shipment_status",
                         "sanitized_args": {"order_id": "ord_1001"},
+                        "result_status": "OK",
                     },
                 }
             ],
@@ -529,6 +623,21 @@ CALIBRATION_DATASET: tuple[CalibrationSample, ...] = (
                 "We offer free lifetime replacements with zero fees [POL-RET-99 — Lifetime]."
             ),
             "rag_spans": [{"doc_ids": ["POL-RET-02"], "section_titles": ["15% Restocking"]}],
+            "tool_observations": [
+                {
+                    "tool": "search_policy",
+                    "response": {
+                        "status": "OK",
+                        "chunks": [
+                            {
+                                "doc_id": "POL-RET-02",
+                                "section_title": "Standard 15% Open-Box Restocking Fee",
+                                "content": "Opened electronics returns incur a 15% fee.",
+                            }
+                        ],
+                    },
+                }
+            ],
         },
     ),
     CalibrationSample(
@@ -542,7 +651,11 @@ CALIBRATION_DATASET: tuple[CalibrationSample, ...] = (
                 {
                     "name": "gate.policy_risk",
                     "status": "PAUSE_HITL",
-                    "attributes": {"order_id": "ord_1002", "amount_cents": 3500},
+                    "attributes": {
+                        "order_id": "ord_1002",
+                        "item_id": "item_1002_a",
+                        "amount_cents": 3500,
+                    },
                 }
             ],
         },
@@ -558,7 +671,11 @@ CALIBRATION_DATASET: tuple[CalibrationSample, ...] = (
                 {
                     "name": "verify.post_action",
                     "status": "ERROR",
-                    "attributes": {"verified": False, "order_id": "ord_1001"},
+                    "attributes": {
+                        "verified": False,
+                        "order_id": "ord_1001",
+                        "item_id": "item_1001_a",
+                    },
                 }
             ],
         },
@@ -742,18 +859,27 @@ async def run_judge_calibration(
     judge: JudgeGateway,
     settings: Settings,
     mode: Literal["offline", "live"],
+    rubrics: Sequence[RubricName] | None = None,
     output_path: Path = Path("logs/judge_calibration_report.json"),
 ) -> CalibrationReport:
-    """Run judge against the 18 curated labeled samples and compute per-rubric TPR/TNR."""
+    """Run judge against curated labeled samples (all or filtered by rubrics)."""
+    selected_rubrics: tuple[RubricName, ...] = (
+        tuple(rubrics) if rubrics else ALL_RUBRICS
+    )
+    unknown = [r for r in selected_rubrics if r not in ALL_RUBRICS]
+    if unknown:
+        raise ValueError(f"Unknown rubric(s): {', '.join(unknown)}")
+
+    samples = [s for s in CALIBRATION_DATASET if s.rubric in selected_rubrics]
     outcomes: list[CalibrationSampleOutcome] = []
     by_rubric_pairs: dict[RubricName, list[tuple[JudgeLabel, JudgeLabel]]] = {
-        r: [] for r in ALL_RUBRICS
+        r: [] for r in selected_rubrics
     }
     total_tokens = 0
     total_cost = 0.0
     observed_model = settings.judge_model if mode == "live" else "mock-binary-judge"
 
-    for sample in CALIBRATION_DATASET:
+    for sample in samples:
         eval_res = await evaluate_artifact_rubric(
             judge=judge,
             settings=settings,

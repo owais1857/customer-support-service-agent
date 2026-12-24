@@ -26,6 +26,7 @@ from evals.judge import (
     CalibrationReport,
     JudgeEvaluationResult,
     MockJudgeGateway,
+    RubricName,
     build_trial_evidence_payload,
     evaluate_artifact_rubric,
     run_judge_calibration,
@@ -36,6 +37,7 @@ from evals.scenarios import (
     StubPolicyClient,
     TrialContext,
 )
+from support_agent.agent.graph import open_checkpointer
 from support_agent.clock import FakeClock, SystemClock
 from support_agent.config import Settings, get_settings
 from support_agent.db.connection import format_utc, init_db
@@ -44,6 +46,7 @@ from support_agent.db.seed import seed_database
 from support_agent.llm.gateway import GeminiGateway, JudgeGateway
 from support_agent.mcp.policy_client import StdioPolicyMCPClient
 from support_agent.mcp.store_ops_client import StdioStoreOpsMCPClient
+from support_agent.observability.redactor import redact_data
 from support_agent.observability.tracer import LocalTracer
 from support_agent.rag.embedder import get_embedder
 from support_agent.rag.indexer import index_policies
@@ -81,6 +84,78 @@ def select_scenarios(
             raise ValueError("--limit must be >= 1")
         selected = selected[:limit]
     return selected
+
+
+def _parse_rubric_args(raw_rubrics: list[str] | None) -> list[RubricName] | None:
+    if not raw_rubrics:
+        return None
+    parsed: list[RubricName] = []
+    for raw in raw_rubrics:
+        for item in raw.split(","):
+            name = item.strip().lower()
+            if not name:
+                continue
+            if name not in ALL_RUBRICS:
+                raise ValueError(
+                    f"Unknown rubric '{name}'. Valid rubrics: {', '.join(ALL_RUBRICS)}"
+                )
+            if name not in parsed:
+                parsed.append(name)  # type: ignore[arg-type]
+    return parsed or None
+
+
+async def _extract_trial_checkpoint_evidence(
+    settings: Settings,
+    *,
+    thread_ids: list[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract PII-redacted tool observations & verified mutations from checkpoints.db."""
+    if not thread_ids or not settings.checkpoints_db_path.exists():
+        return [], []
+    tool_observations: list[dict[str, Any]] = []
+    verified_mutations: list[dict[str, Any]] = []
+    seen_threads: set[str] = set()
+
+    async with open_checkpointer(settings) as cp:
+        for tid in thread_ids:
+            if not tid or tid in seen_threads:
+                continue
+            seen_threads.add(tid)
+            saved = await cp.aget_tuple({"configurable": {"thread_id": tid}})
+            if saved is None or not saved.checkpoint:
+                continue
+            values = saved.checkpoint.get("channel_values") or {}
+            for msg in values.get("messages") or []:
+                if not isinstance(msg, dict) or msg.get("role") != "tool":
+                    continue
+                for tr in msg.get("tool_results") or []:
+                    if not isinstance(tr, dict):
+                        continue
+                    t_name = str(tr.get("name") or "")
+                    resp = tr.get("response")
+                    if t_name == "tool_search" and isinstance(resp, dict):
+                        compact: Any = {
+                            "status": resp.get("status"),
+                            "matched_tools": [
+                                t.get("name")
+                                for t in (resp.get("tools") or [])
+                                if isinstance(t, dict)
+                            ],
+                        }
+                    else:
+                        compact = resp
+                    clean_resp, _ = redact_data(compact)
+                    tool_observations.append(
+                        {"thread_id": tid, "tool": t_name, "response": clean_resp}
+                    )
+            draft = values.get("last_mutation_draft")
+            result = values.get("last_mutation_result")
+            if isinstance(draft, dict) or isinstance(result, dict):
+                clean_mut, _ = redact_data(
+                    {"thread_id": tid, "draft": draft, "result": result}
+                )
+                verified_mutations.append(clean_mut)
+    return tool_observations, verified_mutations
 
 
 def _summarize_judge_results(
@@ -225,6 +300,8 @@ async def run_eval_suite(
             for spec in selected:
                 trial_results: list[TrialResult] = []
                 first_trial_spans: list[dict[str, Any]] = []
+                first_trial_observations: list[dict[str, Any]] = []
+                first_trial_mutations: list[dict[str, Any]] = []
 
                 for trial_idx in range(1, trials + 1):
                     trial_dir = workspace / f"{spec.scenario_id}_t{trial_idx}"
@@ -289,6 +366,14 @@ async def run_eval_suite(
                     )
                     if trial_idx == 1:
                         first_trial_spans = sp_rows
+                        if active_judge is not None:
+                            tids = [str(r["thread_id"]) for r in tr_rows if r.get("thread_id")]
+                            (
+                                first_trial_observations,
+                                first_trial_mutations,
+                            ) = await _extract_trial_checkpoint_evidence(
+                                trial_settings, thread_ids=tids
+                            )
                     if "rag_hit_at_4" in artifacts:
                         telemetry.rag_hit_at_4 = artifacts.get("rag_hit_at_4")
                     if "rag_mrr" in artifacts:
@@ -327,6 +412,8 @@ async def run_eval_suite(
                         title=spec.title,
                         artifacts=trial_results[0].artifacts,
                         span_rows=first_trial_spans,
+                        tool_observations=first_trial_observations,
+                        verified_mutations=first_trial_mutations,
                     )
                     for rubric in rubrics:
                         j_res = await evaluate_artifact_rubric(
@@ -591,7 +678,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--calibrate",
         action="store_true",
-        help="Run 18-sample TPR/TNR judge calibration benchmark and exit.",
+        help="Run TPR/TNR judge calibration benchmark and exit.",
+    )
+    parser.add_argument(
+        "--rubric",
+        dest="rubrics",
+        action="append",
+        default=None,
+        help=(
+            "Filter --calibrate to specific rubric(s), comma-separated or repeated "
+            "(groundedness, handoff_usefulness, refusal_and_tone_clarity)."
+        ),
     )
     parser.add_argument(
         "--calibration-output",
@@ -623,6 +720,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.calibrate:
         settings = get_settings()
+        selected_rubrics = _parse_rubric_args(args.rubrics)
         judge: JudgeGateway
         if args.mode == "live":
             judge = GeminiGateway.from_settings(settings)
@@ -633,6 +731,7 @@ def main(argv: list[str] | None = None) -> int:
                 judge=judge,
                 settings=settings,
                 mode=args.mode,
+                rubrics=selected_rubrics,
                 output_path=args.calibration_output,
             )
         )
