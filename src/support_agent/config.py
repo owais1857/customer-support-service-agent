@@ -63,11 +63,14 @@ class Settings(BaseSettings):
     refund_velocity_max_auto_refunds: int = 2
     confirmation_max_reprompts: int = 1
 
-    # 2-Model Gemini cascade & resilience settings
+    # 2-Model Gemini cascade, LLM-as-a-judge & resilience settings
     gemini_api_key: SecretStr | None = None
     triage_model: str = "gemini-3.5-flash-lite"
     agent_model: str = "gemini-4-hydrogen"
     agent_fallback_model: str | None = "gemini-3.8-flash"
+    judge_model: str = "gemini-3.5-flash-lite"
+    judge_fallback_model: str | None = "gemini-3.8-flash"
+    judge_thinking_level: str = "LOW"
     llm_timeout_seconds: float = 90.0
     llm_timeout_max_retries: int = 0
     llm_max_retries: int = 3

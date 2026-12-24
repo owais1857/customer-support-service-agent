@@ -20,18 +20,28 @@ from evals.graders import (
     extract_trial_traces,
     persist_eval_traces_to_store,
 )
+from evals.judge import (
+    ALL_RUBRICS,
+    SCENARIO_RUBRICS,
+    CalibrationReport,
+    JudgeEvaluationResult,
+    MockJudgeGateway,
+    build_trial_evidence_payload,
+    evaluate_artifact_rubric,
+    run_judge_calibration,
+)
 from evals.scenarios import (
     SCENARIO_REGISTRY,
     ScenarioSpec,
     StubPolicyClient,
     TrialContext,
 )
-from support_agent.clock import FakeClock
+from support_agent.clock import FakeClock, SystemClock
 from support_agent.config import Settings, get_settings
 from support_agent.db.connection import format_utc, init_db
 from support_agent.db.queue import JobQueueRepository
 from support_agent.db.seed import seed_database
-from support_agent.llm.gateway import GeminiGateway
+from support_agent.llm.gateway import GeminiGateway, JudgeGateway
 from support_agent.mcp.policy_client import StdioPolicyMCPClient
 from support_agent.mcp.store_ops_client import StdioStoreOpsMCPClient
 from support_agent.observability.tracer import LocalTracer
@@ -73,6 +83,47 @@ def select_scenarios(
     return selected
 
 
+def _summarize_judge_results(
+    results: list[JudgeEvaluationResult],
+    *,
+    judged_scenarios: int,
+) -> dict[str, Any]:
+    """Aggregate Layer 2 binary judge verdicts separately from Layer 1 agent metrics."""
+    total_evals = len(results)
+    passed_evals = sum(1 for r in results if r.verdict == "PASS")
+    failed_evals = total_evals - passed_evals
+    total_tokens = sum(r.input_tokens + r.thinking_tokens + r.output_tokens for r in results)
+    total_cost = round(sum(r.shadow_cost_usd for r in results), 6)
+    fallback_calls = sum(1 for r in results if r.fallback_used)
+
+    by_rubric: dict[str, dict[str, Any]] = {}
+    for rubric in ALL_RUBRICS:
+        subset = [r for r in results if r.rubric == rubric]
+        if not subset:
+            continue
+        r_pass = sum(1 for r in subset if r.verdict == "PASS")
+        by_rubric[rubric] = {
+            "total": len(subset),
+            "passed": r_pass,
+            "failed": len(subset) - r_pass,
+            "pass_rate": round(r_pass / len(subset), 4),
+        }
+
+    return {
+        "enabled": True,
+        "judged_scenarios": judged_scenarios,
+        "total_evaluations": total_evals,
+        "passed": passed_evals,
+        "failed": failed_evals,
+        "all_passed": failed_evals == 0,
+        "pass_rate": round(passed_evals / total_evals, 4) if total_evals else None,
+        "total_judge_tokens": total_tokens,
+        "total_judge_shadow_cost_usd": total_cost,
+        "fallback_calls": fallback_calls,
+        "by_rubric": by_rubric,
+    }
+
+
 async def run_eval_suite(
     *,
     base_settings: Settings | None = None,
@@ -82,6 +133,9 @@ async def run_eval_suite(
     trials: int = 1,
     mode: Literal["offline", "live"] = "offline",
     limit: int | None = None,
+    use_judge: bool = False,
+    judge_limit: int | None = None,
+    judge_gateway: JudgeGateway | None = None,
     persist_traces: bool = False,
     output_path: Path = Path("logs/eval_report.json"),
     traces_jsonl_path: Path = Path("logs/eval_traces.jsonl"),
@@ -89,6 +143,8 @@ async def run_eval_suite(
     """Execute selected scenarios across `trials` isolated runs and write eval_report.json."""
     if trials < 1:
         raise ValueError("--trials must be >= 1")
+    if judge_limit is not None and judge_limit < 1:
+        raise ValueError("--judge-limit must be >= 1")
 
     active_base = base_settings or get_settings()
     selected = select_scenarios(max_slice=max_slice, tag=tag, cases=cases, limit=limit)
@@ -101,12 +157,23 @@ async def run_eval_suite(
             raise RuntimeError("GEMINI_API_KEY is required in .env for --mode live.")
         live_gateway = GeminiGateway.from_settings(active_base)
 
+    active_judge: JudgeGateway | None = None
+    if use_judge:
+        if judge_gateway is not None:
+            active_judge = judge_gateway
+        elif mode == "live":
+            active_judge = live_gateway
+        else:
+            active_judge = MockJudgeGateway()
+
     traces_jsonl_path.parent.mkdir(parents=True, exist_ok=True)
     traces_jsonl_path.write_text("", encoding="utf-8")
 
     summaries: list[ScenarioSummary] = []
     collected_traces: list[dict[str, Any]] = []
     collected_spans: list[dict[str, Any]] = []
+    all_judge_results: list[JudgeEvaluationResult] = []
+    judged_scenarios_count = 0
 
     with tempfile.TemporaryDirectory(prefix="voltcraft_eval_") as tmp_str:
         workspace = Path(tmp_str)
@@ -139,6 +206,7 @@ async def run_eval_suite(
             )
 
         stub_policy_schemas = await StubPolicyClient().list_tool_schemas()
+        telemetry_clock = SystemClock()
 
         async with AsyncExitStack() as stack:
             policy_client: StdioPolicyMCPClient | None = None
@@ -156,6 +224,8 @@ async def run_eval_suite(
 
             for spec in selected:
                 trial_results: list[TrialResult] = []
+                first_trial_spans: list[dict[str, Any]] = []
+
                 for trial_idx in range(1, trials + 1):
                     trial_dir = workspace / f"{spec.scenario_id}_t{trial_idx}"
                     trial_dir.mkdir(parents=True, exist_ok=True)
@@ -165,6 +235,7 @@ async def run_eval_suite(
                         busy_timeout_ms=active_base.sqlite_busy_timeout_ms,
                     )
 
+                    # FakeClock keeps business dates/leases deterministic; SystemClock stamps traces
                     clock = FakeClock()
                     trial_settings = active_base.model_copy(
                         update={
@@ -181,7 +252,7 @@ async def run_eval_suite(
                     )
                     tracer = LocalTracer.from_settings(
                         trial_settings,
-                        clock=clock,
+                        clock=telemetry_clock,
                         db_path=shared_store_db,
                         jsonl_path=traces_jsonl_path,
                     )
@@ -193,7 +264,9 @@ async def run_eval_suite(
                         trial_dir=trial_dir,
                         mode=mode,
                         policy_client=policy_client if spec.uses_rag else None,
-                        policy_schemas=policy_schemas if spec.uses_rag else stub_policy_schemas,
+                        policy_schemas=(
+                            policy_schemas if spec.uses_rag else stub_policy_schemas
+                        ),
                         store_ops_client=store_ops_client,
                         store_ops_schemas=store_ops_schemas,
                         traces_jsonl_path=traces_jsonl_path,
@@ -214,6 +287,8 @@ async def run_eval_suite(
                         shared_store_db,
                         busy_timeout_ms=trial_settings.sqlite_busy_timeout_ms,
                     )
+                    if trial_idx == 1:
+                        first_trial_spans = sp_rows
                     if "rag_hit_at_4" in artifacts:
                         telemetry.rag_hit_at_4 = artifacts.get("rag_hit_at_4")
                     if "rag_mrr" in artifacts:
@@ -238,6 +313,31 @@ async def run_eval_suite(
                             artifacts=artifacts,
                         )
                     )
+
+                # Opt-in Layer 2 binary judge (capped independently by --judge-limit)
+                scenario_judge_dicts: list[dict[str, Any]] = []
+                rubrics = SCENARIO_RUBRICS.get(spec.scenario_id, ())
+                within_judge_budget = (
+                    judge_limit is None or judged_scenarios_count < judge_limit
+                )
+                if active_judge is not None and rubrics and within_judge_budget:
+                    judged_scenarios_count += 1
+                    evidence = build_trial_evidence_payload(
+                        scenario_id=spec.scenario_id,
+                        title=spec.title,
+                        artifacts=trial_results[0].artifacts,
+                        span_rows=first_trial_spans,
+                    )
+                    for rubric in rubrics:
+                        j_res = await evaluate_artifact_rubric(
+                            judge=active_judge,
+                            settings=active_base,
+                            scenario_id=spec.scenario_id,
+                            rubric=rubric,
+                            payload=evidence,
+                        )
+                        all_judge_results.append(j_res)
+                        scenario_judge_dicts.append(j_res.model_dump())
 
                 passed_count = sum(1 for t in trial_results if t.passed)
                 total_toks = sum(
@@ -266,6 +366,7 @@ async def run_eval_suite(
                         avg_latency_ms=avg_lat,
                         total_tokens=total_toks,
                         total_shadow_cost_usd=total_cost,
+                        judge_results=scenario_judge_dicts,
                         trials=trial_results,
                     )
                 )
@@ -279,6 +380,14 @@ async def run_eval_suite(
             busy_timeout_ms=active_base.sqlite_busy_timeout_ms,
         )
 
+    judge_summary = (
+        _summarize_judge_results(
+            all_judge_results, judged_scenarios=judged_scenarios_count
+        )
+        if use_judge
+        else None
+    )
+
     report = aggregate_report(
         generated_at=format_utc(datetime.now(UTC)),
         mode=mode,
@@ -287,9 +396,12 @@ async def run_eval_suite(
             "tag": tag,
             "cases": cases,
             "limit": limit,
+            "judge": use_judge,
+            "judge_limit": judge_limit,
         },
         trials_per_case=trials,
         summaries=summaries,
+        judge_summary=judge_summary,
         persisted_traces_count=persisted_count,
     )
 
@@ -306,16 +418,24 @@ def format_terminal_summary(report: EvalReport) -> str:
     lines = [
         "",
         f"VoltCraft Support Agent Evaluation Report ({report.mode.upper()} | env={report.env})",
-        "=" * 88,
-        f"{'ID':<5} {'Slice':<6} {'Pass':<7} {'pass^k':<7} {'Tokens':>8} {'Cost USD':>10}  Title",
-        "-" * 88,
+        "=" * 94,
+        (
+            f"{'ID':<5} {'Slice':<6} {'Pass':<7} {'pass^k':<7} "
+            f"{'Tokens':>8} {'Cost USD':>10} {'Judge':<8} Title"
+        ),
+        "-" * 94,
     ]
     for s in report.scenarios:
         pass_ratio = f"{s.trials_passed}/{s.trials_requested}"
         pk = "PASS" if s.pass_power_k else "FAIL"
+        if s.judge_results:
+            j_ok = sum(1 for j in s.judge_results if j["verdict"] == "PASS")
+            j_col = f"{j_ok}/{len(s.judge_results)}"
+        else:
+            j_col = "-"
         lines.append(
             f"{s.scenario_id:<5} S{s.slice:<5} {pass_ratio:<7} {pk:<7} "
-            f"{s.total_tokens:>8} ${s.total_shadow_cost_usd:>9.6f}  {s.title}"
+            f"{s.total_tokens:>8} ${s.total_shadow_cost_usd:>9.6f} {j_col:<8} {s.title}"
         )
 
     eff = report.efficiency_metrics
@@ -328,7 +448,7 @@ def format_terminal_summary(report: EvalReport) -> str:
     )
     lines.extend(
         [
-            "-" * 88,
+            "-" * 94,
             (
                 f"Resolution (k=1): {report.scenarios_passed_k1}/{report.total_scenarios} "
                 f"({report.task_resolution_rate_k1 * 100:.1f}%) | "
@@ -351,6 +471,18 @@ def format_terminal_summary(report: EvalReport) -> str:
             ),
         ]
     )
+    if report.judge_summary:
+        js = report.judge_summary
+        rubric_bits = ", ".join(
+            f"{k}={v['passed']}/{v['total']}"
+            for k, v in (js.get("by_rubric") or {}).items()
+        )
+        lines.append(
+            f"Layer 2 Judge: {js['passed']}/{js['total_evaluations']} PASS "
+            f"({js['judged_scenarios']} scenarios | {rubric_bits or 'none'}) | "
+            f"Judge Tokens: {js['total_judge_tokens']} | "
+            f"Judge Cost: ${js['total_judge_shadow_cost_usd']:.6f}"
+        )
     if report.persisted_traces_count:
         lines.append(
             f"Persisted {report.persisted_traces_count} env='eval' trace(s) into store.db."
@@ -363,7 +495,37 @@ def format_terminal_summary(report: EvalReport) -> str:
                 f"  - {fail['scenario_id']} trial {fail['trial_index']}: "
                 f"error={fail['error']} checks={fail['failed_checks']}"
             )
-    lines.append("=" * 88)
+    lines.append("=" * 94)
+    return "\n".join(lines)
+
+
+def format_calibration_summary(report: CalibrationReport) -> str:
+    """Render per-rubric TPR / TNR calibration metrics as an ASCII table."""
+    lines = [
+        "",
+        f"Binary LLM-as-a-Judge Calibration Report ({report.mode.upper()} | {report.judge_model})",
+        "=" * 88,
+        f"{'Rubric':<26} {'N':>3} {'TP':>3} {'FP':>3} {'TN':>3} {'FN':>3} "
+        f"{'TPR':>7} {'TNR':>7} {'Acc':>7} {'J':>7}",
+        "-" * 88,
+    ]
+    for name, m in report.per_rubric.items():
+        lines.append(
+            f"{name:<26} {m.total:>3} {m.tp:>3} {m.fp:>3} {m.tn:>3} {m.fn:>3} "
+            f"{m.tpr * 100:>6.1f}% {m.tnr * 100:>6.1f}% "
+            f"{m.raw_accuracy * 100:>6.1f}% {m.informedness_youden_j:>7.3f}"
+        )
+    lines.extend(
+        [
+            "-" * 88,
+            (
+                f"Total Samples: {report.total_samples} | "
+                f"Judge Tokens: {report.total_judge_tokens} | "
+                f"Shadow Cost: ${report.total_judge_shadow_cost_usd:.6f}"
+            ),
+            "=" * 88,
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -408,7 +570,34 @@ def _build_parser() -> argparse.ArgumentParser:
         "--limit",
         type=int,
         default=None,
-        help="Cap number of selected scenarios (quota-safe for --mode live).",
+        help="Cap total executed scenarios (quota-safe for --mode live).",
+    )
+    parser.add_argument(
+        "--judge",
+        action="store_true",
+        help="Enable opt-in Layer 2 binary LLM-as-a-Judge evaluation.",
+    )
+    parser.add_argument(
+        "--judge-limit",
+        type=int,
+        default=None,
+        help="Cap number of judged scenarios independently of executed scenarios.",
+    )
+    parser.add_argument(
+        "--strict-judge",
+        action="store_true",
+        help="Exit with code 1 if any Layer 2 judge rubric returns FAIL.",
+    )
+    parser.add_argument(
+        "--calibrate",
+        action="store_true",
+        help="Run 18-sample TPR/TNR judge calibration benchmark and exit.",
+    )
+    parser.add_argument(
+        "--calibration-output",
+        type=Path,
+        default=Path("logs/judge_calibration_report.json"),
+        help="Destination path for calibration JSON report.",
     )
     parser.add_argument(
         "--persist-traces",
@@ -432,6 +621,25 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.calibrate:
+        settings = get_settings()
+        judge: JudgeGateway
+        if args.mode == "live":
+            judge = GeminiGateway.from_settings(settings)
+        else:
+            judge = MockJudgeGateway()
+        cal_report = asyncio.run(
+            run_judge_calibration(
+                judge=judge,
+                settings=settings,
+                mode=args.mode,
+                output_path=args.calibration_output,
+            )
+        )
+        print(format_calibration_summary(cal_report))
+        print(f"Calibration report written to: {args.calibration_output}")
+        return 0
+
     report = asyncio.run(
         run_eval_suite(
             max_slice=args.max_slice,
@@ -440,6 +648,8 @@ def main(argv: list[str] | None = None) -> int:
             trials=args.trials,
             mode=args.mode,
             limit=args.limit,
+            use_judge=args.judge,
+            judge_limit=args.judge_limit,
             persist_traces=args.persist_traces,
             output_path=args.output,
             traces_jsonl_path=args.traces_jsonl,
@@ -447,11 +657,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(format_terminal_summary(report))
     print(f"Report written to: {args.output}")
-    all_ok = (
+    layer1_ok = (
         report.hard_gates_all_passed
         and report.scenarios_passed_power_k == report.total_scenarios
     )
-    return 0 if all_ok else 1
+    judge_ok = True
+    if args.strict_judge and report.judge_summary is not None:
+        judge_ok = bool(report.judge_summary.get("all_passed", False))
+    return 0 if (layer1_ok and judge_ok) else 1
 
 
 if __name__ == "__main__":

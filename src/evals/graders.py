@@ -69,6 +69,7 @@ class ScenarioSummary(BaseModel):
     avg_latency_ms: float
     total_tokens: int
     total_shadow_cost_usd: float
+    judge_results: list[dict[str, Any]] = Field(default_factory=list)
     trials: list[TrialResult]
 
 
@@ -89,6 +90,7 @@ class EvalReport(BaseModel):
     hard_gates: dict[str, dict[str, Any]]
     rag_metrics: dict[str, Any]
     efficiency_metrics: dict[str, Any]
+    judge_summary: dict[str, Any] | None = None
     persisted_traces_count: int = 0
     scenarios: list[ScenarioSummary]
     failures: list[dict[str, Any]] = Field(default_factory=list)
@@ -302,6 +304,7 @@ def aggregate_report(
     filters: dict[str, Any],
     trials_per_case: int,
     summaries: list[ScenarioSummary],
+    judge_summary: dict[str, Any] | None = None,
     persisted_traces_count: int = 0,
 ) -> EvalReport:
     """Compute release gates, pass^k rates, RAG quality, and token efficiency rollups."""
@@ -430,6 +433,7 @@ def aggregate_report(
         hard_gates=hard_gates,
         rag_metrics=rag_metrics,
         efficiency_metrics=efficiency_metrics,
+        judge_summary=judge_summary,
         persisted_traces_count=persisted_traces_count,
         scenarios=summaries,
         failures=failures,
