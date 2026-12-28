@@ -169,6 +169,19 @@ Evaluated on the 18-sample balanced `CALIBRATION_DATASET` (6 per rubric: 3 `PASS
 | **Transient `429`/`503` retries on live `E03`/`E10`/`E14` (6 retries)** | Free-Tier Quota Pressure | Bursting multi-step live calls against free-tier RPM triggered transient retries (`0` fallbacks needed). | Validated `GeminiGateway` backoff + `HttpRetryOptions(attempts=1)` + `gemini-3.8-flash` RPD failover; kept offline-first default `pytest` and `--case`/`--judge-limit` quota caps. |
 
 ---
+#### Calibration & Live Scorecard Captures
+
+**Live Agent + Layer 2 Judge Scorecard (`E03`, `E14`):**
+
+![Live E03 and E14 Layer 1 and Layer 2 scorecard](./assets/eval-live-judge-smoke.png)
+
+**Judge Calibration Before Fix (33.3% `groundedness` TPR — exposed thin-evidence gap):**
+
+![Initial 18-sample live judge calibration showing 33.3% groundedness TPR](./assets/eval-calibration-before.png)
+
+**Judge Calibration After Fix (100.0% `groundedness` TPR / TNR after checkpoint `tool_observations` extraction):**
+
+![Post-fix 6-sample live groundedness calibration achieving 100% TPR and TNR](./assets/eval-calibration-after.png)
 
 ## 7. Worthwhile Evaluation Upgrades for Future Versions (v2+)
 

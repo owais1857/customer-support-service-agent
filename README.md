@@ -40,6 +40,49 @@ Full architecture and decision documentation lives in [`docs/scope-and-requireme
 
 ---
 
+## Live Walkthrough & Screenshots
+
+### 1. Guest Isolation, Login Auto-Resume & Line-Item Tracking
+Unauthenticated Guests run on a physically unbound `guest_graph` and are prompted to sign in (`POL-SUP-01`). Signing in binds the existing thread, automatically resumes the saved `pending_intent`, and reports per-item shipment statuses from live `store.db`.
+
+![Guest isolation, login auto-resume, and line-item tracking](docs/assets/01-guest-login-continuity.png)
+
+### 2. Cross-Account IDOR Protection
+`customer_id` is stripped from LLM-facing tool schemas and injected server-side from the verified Bearer token. Queries for another customer's `order_id` hit `WHERE ... AND customer_id = ?`, returning uniform `NOT_FOUND` with zero foreign metadata leaked.
+
+![Cross-account IDOR blocking in live chat](docs/assets/02-idor-protection.png)
+
+### 3. Manager HITL Review Portal (`/manager`) & Live Pause/Resume
+Exception refunds (above `$50`, out-of-window, damaged/partial, or past the 90-day velocity cap) pause via replay-safe LangGraph `interrupt()` and surface in the Bearer-protected `/manager` portal with policy triggers and Approve/Reject controls.
+
+![Store Manager HITL approval queue](docs/assets/03-manager-hitl-queue.png)
+
+While paused, the customer thread locks (`409 Conflict`) and polls `/api/threads/{thread_id}/latest-resume` until the Store Manager submits a decision—resuming the exact checkpoint (`0` LLM calls) and streaming the outcome (here, a Manager rejection with note and zero refund rows written).
+
+![HITL pause and live resume after Manager decision](docs/assets/04-hitl-pause-and-resume.png)
+
+### 4. Manager Telemetry: Token Rollups, KV-Cache Hygiene & Shadow Cost
+Per-span `llm.*` shadow costs, token splits (`input`, `cached`, `thinking`, `output`), KV-cache hit ratios, and `0`-token deterministic guard/resume turns are surfaced in `/manager` behind `require_manager`.
+
+![Manager Telemetry dashboard showing token rollups, KV-cache hits, and shadow cost](docs/assets/05-manager-telemetry.png)
+
+<details>
+<summary><strong>Deep Dive: Immutable Audit Ledger &amp; PII-Redacted Trace Spans</strong></summary>
+
+#### Immutable Governance Audit Ledger (`audit_log`)
+Records verified actor identity, governing policy rule, and `before` / `after` state snapshots for every mutation, block, confirmation outcome, and HITL decision.
+
+![Immutable audit_log ledger in /manager](docs/assets/06-audit-ledger.png)
+
+#### Redacted Trace Span Breakdown
+Every trace passes through `LocalTracer.record_trace()` for Luhn/regex PII scrubbing before persisting compact OTel-aligned spans.
+
+![PII-redacted trace spans](docs/assets/07-trace-spans.png)
+
+</details>
+
+---
+
 ## Quick Start
 
 ### Prerequisites
@@ -123,6 +166,8 @@ uv run pytest -v -s -m live_llm
 | **Live Gemini Smoke (`E03`, `E10`, `E14`)** | Live | **3/3 (100.0%)** | 18,490 tokens, `$0.008692` shadow cost, RAG `Hit@4=1.0` |
 | **Live Gemini + Judge (`E03`, `E14`)** | Live | **2/2 L1 · 3/3 L2 Judge** | `groundedness` 2/2, `handoff_usefulness` 1/1 (`$0.000678` judge cost) |
 | **Live Binary Judge Calibration** | Live | **100% TPR / 100% TNR** | All 3 rubrics (`J=1.000`, `gemini-3.5-flash-lite`) after checkpoint `tool_observations` fix |
+
+See [`docs/evaluation.md`](./docs/evaluation.md) for the live Layer 1 + Layer 2 scorecard, before/after TPR/TNR calibration captures, and Open/Axial trace error analysis.
 
 ---
 
